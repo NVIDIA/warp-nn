@@ -61,11 +61,13 @@ def test_describe_error():
 
 
 def test_describe_device():
-    description = _environment.describe_device(wp.get_device(DEVICE))
-    assert description.startswith(wp.get_device(DEVICE).name)
-    if wp.get_device(DEVICE).is_cuda:
-        assert f"sm_{wp.get_device(DEVICE).arch}" in description and "CUDA driver" in description
-    assert "logical cores" in _environment.describe_device(wp.get_device("cpu"))
+    device = wp.get_device(DEVICE)
+    description = _environment.describe_device(device)
+    if device.is_cuda:
+        assert description.startswith(device.name)
+        assert f"sm_{device.arch}" in description
+        assert "CUDA driver" in description
+    assert _environment.describe_device(wp.get_device("cpu")) == _environment.describe_host()
     assert "logical cores" in _environment.describe_host()
 
 
