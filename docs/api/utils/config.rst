@@ -70,6 +70,8 @@ Guidelines
     The best values depend on the GPU, the data type and the array sizes. The guidelines above are starting points:
     if performance matters for your workload, benchmark a few tile shapes and ``block_dim`` values.
 
+.. _default-kernel-config:
+
 Default values
 --------------
 

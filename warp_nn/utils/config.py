@@ -86,7 +86,7 @@ def _adapt_tile(
     below its minimum size is its own minimum size.
 
     :param tile: The configured tile.
-    :param block_dim: The configured block dimension. A non-positive one is kept.
+    :param block_dim: The configured block dimension.
     :param shape: The launch shape (the array covered by the tiles), with as many dimensions as the tile.
     :param num_sms: The number of SMs of the device. Zero (e.g. for CPU devices) skips the shrink step and the one
         thread per tile element of small grids, which only serve to keep the SMs busy.
@@ -97,10 +97,13 @@ def _adapt_tile(
 
     :return: The adapted tile and block dimension.
 
-    :raises ValueError: If the tile has non-positive dimensions, or not as many dimensions as the launch shape.
+    :raises ValueError: If the tile has non-positive dimensions, if the block dimension is not positive, or if the
+        tile has not as many dimensions as the launch shape.
     """
     if min(tile) <= 0:
         raise ValueError(f"The tile dimensions must be positive (got {tile})")
+    if block_dim <= 0:
+        raise ValueError(f"The block dimension must be positive (got {block_dim})")
     if len(tile) != len(shape):
         raise ValueError(f"The tile {tile} and the launch shape {shape} must have the same number of dimensions")
     ndim = len(tile)
@@ -147,26 +150,25 @@ def _adapt_tile(
             adapted[dim] = smaller
             elements = reduced_elements
     # 4. block dimension
-    if block_dim > 0:
-        if policy.limit_inference_threads_by_columns and not backward and blocks >= target_blocks > 0:
-            # Across a full grid, use fewer warps per block and let each warp process more tile rows.
-            column_warps = -(-adapted[-1] // _WARP_SIZE)
-            block_dim = min(block_dim, column_warps * _WARP_SIZE)
-        few_blocks = 0 < blocks < policy.thread_per_element_blocks_per_sm * num_sms
-        shrank = elements < elements_before_shrink
-        one_thread_per_element = few_blocks or (policy.thread_per_element_after_shrink and shrank)
-        elements_per_thread = 1 if one_thread_per_element else max(1, max_elements // block_dim)
-        elements_per_warp = elements_per_thread * _WARP_SIZE
-        threads = min(block_dim, -(-elements // elements_per_warp) * _WARP_SIZE)
-        # more threads (whole warps, up to the configured block dimension) if they divide the tile elements evenly:
-        # every thread then gets the same number of elements, and Warp skips the per-element bounds checks of the
-        # register tiles of the adapted tile shape (whose size is then a multiple of the block dimension). The threads
-        # are only raised, never lowered, so that the block keeps its parallelism
-        if elements % threads:
-            threads = next(
-                (n for n in range(threads + _WARP_SIZE, block_dim + 1, _WARP_SIZE) if elements % n == 0), threads
-            )
-        block_dim = threads
+    if policy.limit_inference_threads_by_columns and not backward and blocks >= target_blocks > 0:
+        # Across a full grid, use fewer warps per block and let each warp process more tile rows.
+        column_warps = -(-adapted[-1] // _WARP_SIZE)
+        block_dim = min(block_dim, column_warps * _WARP_SIZE)
+    few_blocks = 0 < blocks < policy.thread_per_element_blocks_per_sm * num_sms
+    shrank = elements < elements_before_shrink
+    one_thread_per_element = few_blocks or (policy.thread_per_element_after_shrink and shrank)
+    elements_per_thread = 1 if one_thread_per_element else max(1, max_elements // block_dim)
+    elements_per_warp = elements_per_thread * _WARP_SIZE
+    threads = min(block_dim, -(-elements // elements_per_warp) * _WARP_SIZE)
+    # more threads (whole warps, up to the configured block dimension) if they divide the tile elements evenly:
+    # every thread then gets the same number of elements, and Warp skips the per-element bounds checks of the
+    # register tiles of the adapted tile shape (whose size is then a multiple of the block dimension). The threads
+    # are only raised, never lowered, so that the block keeps its parallelism
+    if elements % threads:
+        threads = next(
+            (n for n in range(threads + _WARP_SIZE, block_dim + 1, _WARP_SIZE) if elements % n == 0), threads
+        )
+    block_dim = threads
     return tuple(adapted), block_dim
 
 
@@ -267,9 +269,11 @@ class KernelConfig:
     """Configuration for Warp kernels generation."""
 
     block_dim: int
-    """Maximum number of CUDA thread blocks to use.
+    """Number of threads per block, which cooperate on a tile (an upper bound if :py:attr:`adaptive` is true).
 
-    It only has an effect for CUDA kernel launches. If negative or zero, the default value (256) is used.
+    It mainly affects CUDA kernel launches. If negative or zero, the default block dimension (see
+    :ref:`default values <default-kernel-config>`) is used, even within a :func:`kernel_config` context nested in one
+    that sets a positive block dimension.
     """
 
     tile_1d: tuple[int]

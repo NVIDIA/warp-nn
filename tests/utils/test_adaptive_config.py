@@ -174,14 +174,12 @@ def test_adapt_tile_matmul_bounds(capsys, num_sms, backward):
             assert rows >= 16 and columns >= 8 and 32 <= block_dim <= 256
 
 
-def test_adapt_tile_keeps_non_positive_block_dim(capsys):
-    assert _adapt_tile((16, 64), 0, (64, 128), NUM_SMS, policy=AdaptationPolicy.MATMUL) == ((16, 8), 0)
-    assert _adapt_tile((16, 64), -1, (65536, 8), NUM_SMS, policy=AdaptationPolicy.MATMUL) == ((64, 8), -1)
-
-
 def test_adapt_tile_errors(capsys):
     with pytest.raises(ValueError, match="positive"):
         _adapt_tile((0, 64), 256, (16, 64), NUM_SMS, policy=AdaptationPolicy.ELEMENTWISE)
+    for block_dim in (0, -1):
+        with pytest.raises(ValueError, match="block dimension must be positive"):
+            _adapt_tile((16, 64), block_dim, (16, 64), NUM_SMS, policy=AdaptationPolicy.ELEMENTWISE)
     with pytest.raises(ValueError, match="same number of dimensions"):
         _adapt_tile((16, 64), 256, (16,), NUM_SMS, policy=AdaptationPolicy.ELEMENTWISE)
 

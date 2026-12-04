@@ -55,6 +55,9 @@ def test_kernel_config_non_positive_block_dim(capsys):
             assert get_kernel_config() == default
         assert dataclasses.replace(default, block_dim=block_dim) == default
         assert KernelConfig(**{**dataclasses.asdict(default), "block_dim": block_dim}) == default
+        # the default one, not the block dimension of the enclosing context
+        with kernel_config(block_dim=64), kernel_config(block_dim=block_dim):
+            assert get_kernel_config() == default
 
 
 def test_kernel_config_tiles_as_tuples(capsys):
