@@ -86,7 +86,7 @@ def _adapt_tile(
     below its minimum size is its own minimum size.
 
     :param tile: The configured tile.
-    :param block_dim: The configured block dimension. A non-positive one (the hardware maximum) is kept.
+    :param block_dim: The configured block dimension. A non-positive one is kept.
     :param shape: The launch shape (the array covered by the tiles), with as many dimensions as the tile.
     :param num_sms: The number of SMs of the device. Zero (e.g. for CPU devices) skips the shrink step and the one
         thread per tile element of small grids, which only serve to keep the SMs busy.
@@ -269,7 +269,7 @@ class KernelConfig:
     block_dim: int
     """Maximum number of CUDA thread blocks to use.
 
-    It only has an effect for CUDA kernel launches. If negative or zero, the maximum hardware value will be used.
+    It only has an effect for CUDA kernel launches. If negative or zero, the default value (256) is used.
     """
 
     tile_1d: tuple[int]
@@ -294,6 +294,12 @@ class KernelConfig:
     each adapted tile, on the first launch that needs it. If false, the configured tiles and block dimension are used
     as they are.
     """
+
+    def __post_init__(self) -> None:
+        # a non-positive block dimension is the default one, as Warp resolves it from Warp 1.18: before, the tiled
+        # launches append it to the launch dimensions as it is (launching no thread for zero, raising below zero)
+        if self.block_dim <= 0:
+            object.__setattr__(self, "block_dim", _BLOCK_DIM)
 
     def __hash__(self) -> int:
         return self._hash

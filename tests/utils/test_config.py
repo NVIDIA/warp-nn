@@ -15,7 +15,7 @@
 
 import dataclasses
 
-from warp_nn.utils import get_kernel_config, kernel_config
+from warp_nn.utils import KernelConfig, get_kernel_config, kernel_config
 
 
 def test_kernel_config(capsys):
@@ -45,6 +45,16 @@ def test_kernel_config_adaptive(capsys):
             assert get_kernel_config().adaptive is True
         assert get_kernel_config().adaptive is False
     assert get_kernel_config().adaptive is True
+
+
+def test_kernel_config_non_positive_block_dim(capsys):
+    # Warp 1.15-1.17 launch no thread of a tiled kernel for a zero block dimension, and raise for a negative one
+    default = get_kernel_config()
+    for block_dim in (0, -1):
+        with kernel_config(block_dim=block_dim):
+            assert get_kernel_config() == default
+        assert dataclasses.replace(default, block_dim=block_dim) == default
+        assert KernelConfig(**{**dataclasses.asdict(default), "block_dim": block_dim}) == default
 
 
 def test_kernel_config_tiles_as_tuples(capsys):
