@@ -17,6 +17,7 @@ import pytest
 
 import dataclasses
 import gc
+import itertools
 import weakref
 import torch
 
@@ -25,7 +26,8 @@ import warp as wp
 
 import warp_nn.nn as nn
 from benchmarks._runners import build_torch_runner, build_warp_runner, flatten
-from benchmarks._specs import CATEGORIES, SPECS, InputSpec
+from benchmarks._specs import InputSpec
+from benchmarks.modules import SPECS
 
 
 DEVICE = "cuda:0" if wp.is_cuda_available() else "cpu"
@@ -57,8 +59,9 @@ def test_input_spec_sample():
 def test_specs():
     names = [spec.name for spec in SPECS]
     assert len(names) == len(set(names))
-    assert all(spec.category in CATEGORIES for spec in SPECS)
-    assert {spec.category for spec in SPECS} == set(CATEGORIES)
+    # grouped by category, in this order (the order of the report sections)
+    categories = [category for category, _ in itertools.groupby(spec.category for spec in SPECS)]
+    assert categories == ["activations", "layers", "operators"]
 
 
 @pytest.mark.parametrize("spec", SPECS, ids=lambda spec: spec.name)

@@ -1,0 +1,191 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Benchmark loop shared by the benchmark entry points: select, run and report the benchmarks of the specifications."""
+
+from __future__ import annotations
+
+import contextlib
+import datetime
+import gc
+import pathlib
+import sys
+import tempfile
+import time
+from collections.abc import Sequence
+import torch
+
+import warp as wp
+
+import warp_nn
+import warp_nn.nn
+
+from ._baseline import import_baseline, unload_baseline
+from ._benchmark import BASELINE, CURRENT, Result, StatisticsConfig, describe_error, run_benchmark, warm_up_device
+from ._cli import ParseArgs, benchmark_name, select_specs, spec_categories
+from ._environment import REPOSITORY, collect_metadata
+from ._report import FORMATS
+from ._specs import ModuleSpec
+from ._timing import TimingConfig
+
+
+def _log(message: str) -> None:
+    print(message, file=sys.stderr, flush=True)
+
+
+def _is_failure(error_key: str, *, pytorch: bool) -> bool:
+    # errors are keyed by implementation (e.g. "baseline", "baseline (other instance)") or by pass (e.g. "forward").
+    # The errors of the baseline implementation are expected (e.g. a module that it does not have yet), unless it is
+    # the only reference (without PyTorch), whose comparisons would then be missing
+    baseline = error_key == BASELINE or error_key.startswith(f"{BASELINE} (")
+    return not baseline or not pytorch
+
+
+def main(
+    argv: list[str] | None = None,
+    *,
+    specs: Sequence[ModuleSpec],
+    output_name: str,
+    parse_args: ParseArgs,
+    fail_on_errors: bool = False,
+) -> int:
+    """Run the benchmarks of a benchmark entry point (command line interface) and write the reports.
+
+    The global settings modified while benchmarking (Warp's log level, PyTorch's TF32 flags) are restored afterwards.
+
+    :param argv: The command line arguments (without the program name), or None to use ``sys.argv``.
+    :param specs: Specifications of the modules or models to benchmark.
+    :param output_name: Report file base name and benchmark entry point name.
+    :param parse_args: Command line parser of the benchmark (e.g. :py:func:`_cli.parse_models_args`).
+    :param fail_on_errors: Whether errors result in a nonzero exit status, after writing the reports. Errors of the
+        baseline implementation only (e.g. a module that it does not have yet) are reported but do not fail, unless
+        PyTorch is not benchmarked (the baseline is then the only reference).
+
+    :return: The exit status.
+    """
+    previous = (wp.config.log_level, torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32)
+    # silence Warp's initialization and module loading messages, which would be mixed with the reports on stdout
+    wp.config.log_level = wp.LOG_WARNING
+    try:
+        return _run(argv, specs, output_name=output_name, parse_args=parse_args, fail_on_errors=fail_on_errors)
+    finally:
+        wp.config.log_level, torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32 = previous
+
+
+def _run(
+    argv: list[str] | None,
+    specs: Sequence[ModuleSpec],
+    *,
+    output_name: str,
+    parse_args: ParseArgs,
+    fail_on_errors: bool,
+) -> int:
+    args = parse_args(argv, output_name=output_name, specs=specs)
+    if REPOSITORY not in pathlib.Path(warp_nn.__file__).resolve().parents:
+        _log(f"Warning: the benchmarked warp-nn ({warp_nn.__file__}) is not the one of this repository ({REPOSITORY})")
+    # categories in the order of the specifications (the order of the report sections)
+    categories = spec_categories(specs)
+    specs = select_specs(specs, categories=args.categories, patterns=args.patterns)
+    if not specs:
+        _log(f"No {benchmark_name(output_name)} match the selection")
+        return 1
+    if args.list:
+        # the category only distinguishes the specifications of a benchmark with several categories
+        print("\n".join(f"{spec.category:<12} {spec.name}" if len(categories) > 1 else spec.name for spec in specs))
+        return 0
+    # create the output directory before benchmarking, so that an invalid directory does not lose the results
+    if args.output_dir is not None:
+        args.output_dir.mkdir(parents=True, exist_ok=True)
+    # this script allows TF32 math in PyTorch's matrix multiplications and convolutions (PyTorch itself only allows it
+    # in cuDNN convolutions by default), or uses full single precision math like warp-nn (--disable-tf32)
+    torch.backends.cuda.matmul.allow_tf32 = not args.disable_tf32
+    torch.backends.cudnn.allow_tf32 = not args.disable_tf32
+    timing = TimingConfig(
+        samples=args.samples,
+        min_samples=args.min_samples,
+        min_sample_time=args.min_sample_time,
+        max_time=args.max_time,
+        warmup_time=args.warmup_time,
+    )
+    statistics = StatisticsConfig(confidence=args.confidence, min_effect=args.min_effect)
+    with contextlib.ExitStack() as stack:
+        implementations = {CURRENT: warp_nn.nn}
+        baseline_commit = None
+        if not args.no_baseline:
+            # the exported package must exist while benchmarking (the kernels' source is read on instantiation)
+            directory = pathlib.Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="warp_nn_baseline_")))
+            try:
+                implementations[BASELINE], baseline_commit = import_baseline(
+                    args.baseline_ref, repository=REPOSITORY, destination=directory
+                )
+            except Exception as e:
+                _log(f"Unable to import the baseline '{args.baseline_ref}' (use --no-baseline to skip it): {e}")
+                return 1
+            # undo the import (module caches and search path) before removing the directory
+            stack.callback(unload_baseline, destination=directory)
+            _log(f"Baseline: {args.baseline_ref} ({baseline_commit})")
+        date = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+        warm_up_device(args.device, args.device_warmup)
+        results: list[Result] = []
+        total, start = len(specs) * len(args.batch_sizes), time.perf_counter()
+        for spec in specs:
+            for batch_size in args.batch_sizes:
+                elapsed = time.perf_counter() - start
+                _log(f"[{len(results) + 1:>4}/{total}] {elapsed:7.1f} s  {spec.category}: {spec.name} ({batch_size})")
+                try:
+                    result = run_benchmark(
+                        spec,
+                        batch_size,
+                        implementations=implementations,
+                        device=args.device,
+                        cuda_graph=args.cuda_graph,
+                        timing=timing,
+                        statistics=statistics,
+                        seed=args.seed,
+                        instance_sets=args.instance_sets,
+                        randomize_placement=args.robust,
+                        pytorch=not args.no_pytorch,
+                    )
+                except Exception as e:  # unexpected failure: report it and keep benchmarking the other modules
+                    result = Result(spec.category, spec.name, batch_size, spec.differentiable)
+                    result.errors["benchmark"] = describe_error(e)
+                for note in result.notes:
+                    _log(f"       note: {note}")
+                for key, error in result.errors.items():
+                    _log(f"       {key}: {error}")
+                results.append(result)
+                # release the memory of the benchmarked modules before the next benchmark
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+        metadata = collect_metadata(args, date=date, baseline_commit=baseline_commit)
+        metadata["title"] = f"warp-nn {benchmark_name(output_name)} benchmark"
+        # order of the report sections (the categories of the specifications, not only of the benchmarked ones)
+        metadata["category_order"] = list(categories)
+    for name in args.format:
+        extension, formatter = FORMATS[name]
+        report = formatter(results, metadata)
+        if args.output_dir is None:
+            print(report)
+            continue
+        path = args.output_dir / f"{args.output_name}{extension}"
+        try:
+            path.write_text(report, encoding="utf-8")
+            _log(f"Report written to {path}")
+        except OSError as e:  # do not lose the results of a long benchmark
+            _log(f"Unable to write the report to {path} ({e}), printing it instead")
+            print(report)
+    failed = any(_is_failure(key, pytorch=not args.no_pytorch) for result in results for key in result.errors)
+    return int(fail_on_errors and failed)

@@ -22,6 +22,7 @@ from typing import Callable
 import dataclasses
 import functools
 import math
+import pathlib
 import time
 import zlib
 from types import ModuleType
@@ -43,6 +44,11 @@ REFERENCES = (TORCH, BASELINE)  # implementations the current implementation is 
 _SLOW_BUILD_TIME = 1.0  # build time (in seconds) above which the device is warmed up again (for as long)
 _MAX_PADDING = 1 << 22  # maximum size (in bytes) of the random padding allocated before building an instance
 _PADDING_ALIGNMENT = 256  # alignment (in bytes) of the random padding sizes
+# free device memory kept when building more instance sets: a fraction of an instance set's footprint, and the largest
+# of a minimum and a fraction of the device memory (e.g. for the other processes of devices that share host memory)
+_MEMORY_FOOTPRINT_MARGIN = 0.1
+_MIN_FREE_MEMORY = 1 << 30
+_MIN_FREE_MEMORY_FRACTION = 0.05
 
 
 def allocate_padding(name: str, *, device: str, rng: np.random.Generator) -> torch.Tensor | wp.array:
@@ -92,6 +98,9 @@ class Result:
     errors: dict[str, str] = dataclasses.field(default_factory=dict)
     """Errors, by implementation (when building it) or by pass (when timing it)."""
 
+    notes: list[str] = dataclasses.field(default_factory=list)
+    """Notes on how the benchmark was run (e.g. fewer instance sets than requested, for lack of memory)."""
+
 
 def describe_error(error: BaseException, max_length: int = 300) -> str:
     """Describe an exception in a single, length-limited line.
@@ -122,6 +131,60 @@ def make_synchronize(device: str) -> Callable[[], None]:
     if wp.get_device(device).is_cuda:
         return functools.partial(torch.cuda.synchronize, device)
     return lambda: None
+
+
+_CGROUP = pathlib.Path("/sys/fs/cgroup")
+_UNLIMITED = 1 << 60  # memory limits from this size on are unlimited (cgroup v1 reports a huge number)
+
+
+def container_memory(root: pathlib.Path = _CGROUP) -> tuple[int, int] | None:
+    """Get the free and total memory (in bytes) of the container (control group) of the process, if it is limited.
+
+    The used memory excludes the inactive file cache, which the kernel reclaims before reaching the limit.
+    Exceeding the limit kills the process (e.g. a CI job), including when the device shares the host memory and the
+    device allocations count towards the limit (e.g. NVIDIA GB10).
+
+    :param root: The mount point of the control group file system (cgroup v2, or v1 with a ``memory`` hierarchy).
+
+    :return: The free and total memory, or None if the memory is not limited (or the limit is unknown).
+    """
+    for directory, limit_file, usage_file, inactive_key in (
+        (root, "memory.max", "memory.current", "inactive_file"),
+        (root / "memory", "memory.limit_in_bytes", "memory.usage_in_bytes", "total_inactive_file"),
+    ):
+        try:
+            limit = (directory / limit_file).read_text().strip()
+            usage = int((directory / usage_file).read_text())
+            stats = dict(line.split() for line in (directory / "memory.stat").read_text().splitlines())
+        except (OSError, ValueError):
+            continue
+        if limit == "max" or int(limit) >= _UNLIMITED:
+            return None
+        used = usage - int(stats.get(inactive_key, 0))
+        return max(0, int(limit) - used), int(limit)
+    return None
+
+
+def memory_info(device: str) -> dict[str, tuple[int, int]]:
+    """Get the free and total memory (in bytes) of the resources whose exhaustion would stop a benchmark.
+
+    - ``device``: the memory of a CUDA device, as reported by the CUDA driver. It accounts for all the processes and
+      frameworks (e.g. the memory pools of Warp and PyTorch). On devices that share the host memory (e.g. NVIDIA
+      GB10), it is the free memory of the whole system.
+    - ``container``: the memory of the container of the process, if it is limited (see :py:func:`container_memory`).
+
+    :param device: The device.
+
+    :return: The free and total memory, by resource.
+    """
+    info = {}
+    if wp.get_device(device).is_cuda:
+        torch.cuda.synchronize(device)
+        info["device"] = torch.cuda.mem_get_info(device)
+    container = container_memory()
+    if container is not None:
+        info["container"] = container
+    return info
 
 
 def warm_up_device(device: str, duration: float) -> None:
@@ -168,7 +231,9 @@ def run_benchmark(
     :param seed: The seed of the random number generators (inputs and parameters).
     :param instance_sets: The number of instance sets (sets of instances of all the implementations, which share the
         samples), whose build orders alternate. More sets average out the effects of the memory placement of the
-        instances, at the cost of more memory and calibration time.
+        instances, at the cost of more memory and calibration time. Fewer sets are built if the free memory of the
+        device or of the container (see :py:func:`memory_info`) cannot hold another set (the largest one built so
+        far, with a safety margin): the result notes it.
     :param randomize_placement: Whether to randomize the memory placement of the instances (with randomly sized
         padding blocks allocated before building them), so that placement effects average out over the instance sets
         (which should then be several) rather than biasing the comparisons systematically.
@@ -204,7 +269,23 @@ def run_benchmark(
     # padding blocks (kept alive while benchmarking) and their (reproducible) random number generator
     paddings = []
     padding_rng = np.random.default_rng([seed, batch_size, zlib.crc32(spec.name.encode())])
-    for runners, errors, order in zip(instances, failures, orders):
+    # all the instance sets are kept alive while benchmarking: only build the ones that fit in the free memory (e.g. on
+    # devices that share the host memory, running out of memory can kill the process rather than raising an error).
+    # The footprint of a set is the largest decrease of the free memory of a resource while building a set, which
+    # includes the one-time costs of the first set (e.g. kernel loading): it is conservative
+    memory, footprints, limited = memory_info(device), {}, None
+    for index, (runners, errors, order) in enumerate(zip(instances, failures, orders)):
+        if index > 0:
+            for resource, (free, total) in memory.items():
+                reserve = max(_MIN_FREE_MEMORY, _MIN_FREE_MEMORY_FRACTION * total)
+                required = (1.0 + _MEMORY_FOOTPRINT_MARGIN) * footprints.get(resource, 0) + reserve
+                if free < required:
+                    limited = (resource, required, reserve, free)
+                    break
+            if limited is not None:
+                del instances[index:]
+                del failures[index:]
+                break
         for name in order:
             # the parameters are initialized from the global NumPy (warp-nn) and PyTorch random number generators
             np.random.seed(seed)
@@ -215,6 +296,12 @@ def run_benchmark(
                 runners[name] = builders[name]()
             except Exception as e:
                 errors[name] = describe_error(e)
+        if memory:
+            after = memory_info(device)
+            for resource in memory.keys() & after.keys():
+                footprint = memory[resource][0] - after[resource][0]
+                footprints[resource] = max(footprints.get(resource, 0), footprint)
+            memory = after
     # implementations that cannot be built are not benchmarked. If only other instances of an implementation cannot
     # be built (e.g. out of memory), only the leading instance sets that could be completely built are benchmarked
     result.errors.update(failures[0])
@@ -225,6 +312,12 @@ def run_benchmark(
             )
             del instances[index:]
             break
+    if limited is not None:
+        resource, required, reserve, free = limited
+        result.notes.append(
+            f"built {len(instances)} of {instance_sets} instance sets: another one needs {required / 2**30:.1f} GiB of "
+            f"free {resource} memory (including a {reserve / 2**30:.1f} GiB reserve), {free / 2**30:.1f} GiB free"
+        )
     # the device idles (and its clocks drop) during long builds (e.g. compiling kernels), so ramp them up again
     if time.perf_counter() - start > _SLOW_BUILD_TIME:
         warm_up_device(device, _SLOW_BUILD_TIME)

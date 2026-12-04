@@ -38,6 +38,7 @@ METADATA = {
     "baseline_commit": "def",
     "confidence": 0.95,
     "min_effect": 0.02,
+    "category_order": ["activations", "layers", "operators"],
 }
 
 
@@ -63,6 +64,7 @@ def _results() -> list[Result]:
     linear_4096 = Result("layers", "Linear", 4096, True)
     linear_4096.timings = {"forward": {"current": _summary(2e-3), "torch": _summary(1e-3)}}
     linear_4096.comparisons = {"forward": {"torch": _comparison(0.5)}}
+    linear_4096.notes = ["built 1 of 2 instance sets: another one needs 9.0 GiB of free device memory"]
     bitwise = Result("operators", "BitwiseAnd", 1, False)
     bitwise.timings = {"forward": {"current": _summary(10e-6), "torch": _summary(10e-6)}}
     bitwise.comparisons = {"forward": {"torch": _comparison(1.0, significant=False)}}
@@ -121,6 +123,20 @@ def test_to_markdown():
     assert "## Errors" in report and "Linear (batch size 1), baseline: `AttributeError: <missing>`" in report
 
 
+def test_category_order():
+    report = _report.to_markdown(_results(), {**METADATA, "category_order": ["operators", "activations"]})
+    # the categories of the metadata's order first, then the others in the order of the results
+    assert report.index("## Operators") < report.index("## Activations") < report.index("## Layers")
+    # categories without results (e.g. not selected) have no section
+    report = _report.to_markdown(_results(), {**METADATA, "category_order": ["models", "operators"]})
+    assert "## Models" not in report and report.index("## Operators") < report.index("## Layers")
+    # without the metadata's category order (missing or null), in the order of the results
+    without_order = {key: value for key, value in METADATA.items() if key != "category_order"}
+    for metadata in (without_order, {**without_order, "category_order": None}):
+        report = _report.to_markdown(_results(), metadata)
+        assert report.index("## Layers") < report.index("## Operators") < report.index("## Activations")
+
+
 def test_to_markdown_without_device_specifications():
     # e.g. a CPU device, or metadata without the specifications
     metadata = {key: value for key, value in METADATA.items() if key not in ("gpu", "cpu")}
@@ -162,6 +178,22 @@ def test_to_markdown_without_pytorch():
     rows = list(csv.DictReader(io.StringIO(_report.to_csv([result], metadata))))
     assert rows[0]["torch_median_us"] == "" and rows[0]["speedup_vs_torch"] == ""
     assert float(rows[0]["speedup_vs_baseline"]) == pytest.approx(1.004)
+
+
+def test_notes():
+    note = "built 1 of 2 instance sets: another one needs 9.0 GiB of free device memory"
+    markdown = _report.to_markdown(_results(), METADATA)
+    assert f"## Notes\n\n- Linear (batch size 4096): {note}" in markdown
+    html = _report.to_html(_results(), METADATA)
+    assert "<h2>Notes</h2>" in html and f"<li>Linear (batch size 4096): {note}</li>" in html
+    results = json.loads(_report.to_json(_results(), METADATA))["results"]
+    assert [result["notes"] for result in results] == [[], [note], [], []]
+    rows = list(csv.DictReader(io.StringIO(_report.to_csv(_results(), METADATA))))
+    assert {row["notes"] for row in rows if row["batch_size"] == "4096"} == {note}
+    # without notes, no section
+    results = [result for result in _results() if not result.notes]
+    assert "## Notes" not in _report.to_markdown(results, METADATA)
+    assert "<h2>Notes</h2>" not in _report.to_html(results, METADATA)
 
 
 def test_to_json():

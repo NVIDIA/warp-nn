@@ -15,6 +15,7 @@
 
 import pytest
 
+import argparse
 import dataclasses
 import json
 import sys
@@ -25,7 +26,7 @@ import numpy as np
 import warp as wp
 
 import warp_nn.nn as nn
-from benchmarks import _benchmark, _timing, benchmark_modules
+from benchmarks import _benchmark, _cli, _environment, _main, _timing, benchmark_modules
 from benchmarks._benchmark import (
     BASELINE,
     CURRENT,
@@ -36,8 +37,8 @@ from benchmarks._benchmark import (
     run_benchmark,
     warm_up_device,
 )
-from benchmarks._specs import CATEGORIES, SPECS
 from benchmarks._timing import TimingConfig
+from benchmarks.modules import SPECS
 
 
 DEVICE = "cuda:0" if wp.is_cuda_available() else "cpu"
@@ -45,6 +46,12 @@ FAST_TIMING = TimingConfig(samples=2, min_samples=1, min_sample_time=1e-4, warmu
 FAST_ARGS = ["--samples", "2", "--min-samples", "1", "--min-sample-time", "0.0001"]
 FAST_ARGS += ["--warmup-time", "0", "--device-warmup", "0", "--device", DEVICE]
 _SPECS = {spec.name: spec for spec in SPECS}
+CATEGORIES = _cli.spec_categories(SPECS)  # as derived by the benchmark loop
+
+
+def parse_args(argv: list[str] | None) -> argparse.Namespace:
+    """Parse the command line arguments of the modules benchmark."""
+    return _cli.parse_modules_args(argv, output_name="benchmark_modules", specs=SPECS)
 
 
 def test_describe_error():
@@ -54,12 +61,12 @@ def test_describe_error():
 
 
 def test_describe_device():
-    description = benchmark_modules.describe_device(wp.get_device(DEVICE))
+    description = _environment.describe_device(wp.get_device(DEVICE))
     assert description.startswith(wp.get_device(DEVICE).name)
     if wp.get_device(DEVICE).is_cuda:
         assert f"sm_{wp.get_device(DEVICE).arch}" in description and "CUDA driver" in description
-    assert "logical cores" in benchmark_modules.describe_device(wp.get_device("cpu"))
-    assert "logical cores" in benchmark_modules.describe_host()
+    assert "logical cores" in _environment.describe_device(wp.get_device("cpu"))
+    assert "logical cores" in _environment.describe_host()
 
 
 def test_make_synchronize():
@@ -152,11 +159,17 @@ def test_specs_cover_all_modules():
     assert not modules - benchmarked, f"Modules without benchmark: {sorted(m.__name__ for m in modules - benchmarked)}"
     names = [spec.name for spec in SPECS]
     assert len(names) == len(set(names)), "Duplicated benchmark names"
-    assert {spec.category for spec in SPECS} <= set(CATEGORIES)
+
+
+def test_spec_categories():
+    specs = [dataclasses.replace(SPECS[0], category=category) for category in ["b", "a", "b", "c", "a"]]
+    # unique, in their order of first appearance
+    assert _cli.spec_categories(specs) == ("b", "a", "c")
+    assert _cli.spec_categories([]) == ()
 
 
 def test_select_specs():
-    select = benchmark_modules.select_specs
+    select = _cli.select_specs
     assert len(select(SPECS, categories=None, patterns=None)) == len(SPECS)
     assert {spec.category for spec in select(SPECS, categories=["operators"], patterns=None)} == {"operators"}
     assert [spec.name for spec in select(SPECS, categories=None, patterns=["conv*", "LINEAR"])] == [
@@ -168,28 +181,32 @@ def test_select_specs():
 
 
 def test_parse_args():
-    args = benchmark_modules.parse_args([])
+    args = parse_args([])
     assert args.device == ("cuda:0" if wp.is_cuda_available() else "cpu")
     assert args.batch_sizes == [1, 50, 4096, 8192, 32768]
-    assert args.baseline_ref == "develop"
+    assert (args.categories, args.patterns) == (None, None)
+    assert (args.baseline_ref, args.no_baseline, args.no_pytorch) == ("develop", False, False)
     assert args.format == ["markdown"]
+    args = parse_args(["--categories", "layers", "--modules", "Lin*", "--no-baseline", "--device", DEVICE])
+    assert (args.categories, args.patterns, args.no_baseline) == (["layers"], ["Lin*"], True)
+    assert parse_args(["--no-pytorch", "--device", DEVICE]).no_pytorch is True
 
 
 def test_parse_args_tf32():
-    assert benchmark_modules.parse_args(["--device", DEVICE]).disable_tf32 is False
-    assert benchmark_modules.parse_args(["--disable-tf32", "--device", DEVICE]).disable_tf32 is True
+    assert parse_args(["--device", DEVICE]).disable_tf32 is False
+    assert parse_args(["--disable-tf32", "--device", DEVICE]).disable_tf32 is True
 
 
 @pytest.mark.parametrize("disable", [False, True])
 def test_main_tf32(monkeypatch, tmp_path, disable):
     flags = []
-    run_benchmark = benchmark_modules.run_benchmark
+    run_benchmark = _main.run_benchmark
 
     def spy(*args, **kwargs):
         flags.append((torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32))
         return run_benchmark(*args, **kwargs)
 
-    monkeypatch.setattr(benchmark_modules, "run_benchmark", spy)
+    monkeypatch.setattr(_main, "run_benchmark", spy)
     previous = (torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32)
     argv = ["--modules", "Abs", "--batch-sizes", "2", "--no-baseline", *FAST_ARGS, "--format", "json"]
     argv += ["--output-dir", str(tmp_path), *(["--disable-tf32"] if disable else [])]
@@ -205,8 +222,10 @@ def test_main_list(capsys):
     assert capsys.readouterr().out.split() == ["layers", "Linear"]
 
 
-def test_main_no_match():
-    assert benchmark_modules.main(["--modules", "NotAModule"]) == 1
+@pytest.mark.parametrize("list_", [False, True])
+def test_main_no_match(capsys, list_):
+    assert benchmark_modules.main(["--modules", "NotAModule", *(["--list"] if list_ else [])]) == 1
+    assert "No modules match the selection" in capsys.readouterr().err
 
 
 def test_main_stdout(capsys):
@@ -231,6 +250,8 @@ def test_main_output_files(tmp_path):
     ]
     assert data["metadata"]["baseline_ref"] is None
     assert data["metadata"]["device"] == str(wp.get_device(DEVICE))
+    # the categories of the specifications, in their order (the order of the report sections)
+    assert data["metadata"]["category_order"] == list(CATEGORIES)
 
 
 def test_main_missing_baseline(capsys):
@@ -266,14 +287,6 @@ def test_main_no_pytorch(tmp_path):
     assert "Forward vs HEAD" in report and "vs PyTorch" not in report
 
 
-def test_parse_args_no_pytorch_without_default_baseline(capsys):
-    # without a baseline by default (e.g. the networks benchmark), PyTorch is the only reference
-    assert benchmark_modules.parse_args(["--device", DEVICE], no_baseline=True).no_pytorch is False
-    with pytest.raises(SystemExit):
-        benchmark_modules.parse_args(["--no-pytorch", "--device", DEVICE], no_baseline=True)
-    assert "unrecognized arguments: --no-pytorch" in capsys.readouterr().err
-
-
 @pytest.mark.parametrize(
     "argv, message",
     [
@@ -294,21 +307,21 @@ def test_parse_args_no_pytorch_without_default_baseline(capsys):
 )
 def test_parse_args_invalid_values(capsys, argv, message):
     with pytest.raises(SystemExit):
-        benchmark_modules.parse_args([*argv, "--device", DEVICE] if "--device" not in argv else argv)
+        parse_args([*argv, "--device", DEVICE] if "--device" not in argv else argv)
     assert message in capsys.readouterr().err
 
 
 def test_parse_args_output_dir_is_file(capsys, tmp_path):
     (tmp_path / "file").write_text("")
     with pytest.raises(SystemExit):
-        benchmark_modules.parse_args(["--output-dir", str(tmp_path / "file"), "--device", DEVICE])
+        parse_args(["--output-dir", str(tmp_path / "file"), "--device", DEVICE])
     assert "is not a directory" in capsys.readouterr().err
 
 
 @pytest.mark.skipif(not wp.is_cuda_available(), reason="CUDA is not available")
 def test_parse_args_cuda_graph_on_cpu(capsys):
     with pytest.raises(SystemExit):
-        benchmark_modules.parse_args(["--cuda-graph", "--device", "cpu"])
+        parse_args(["--cuda-graph", "--device", "cpu"])
     assert "requires a CUDA device" in capsys.readouterr().err
 
 
@@ -327,7 +340,7 @@ def test_main_unexpected_failure(monkeypatch, capsys):
     def fail(*args, **kwargs):
         raise RuntimeError("unexpected")
 
-    monkeypatch.setattr(benchmark_modules, "run_benchmark", fail)
+    monkeypatch.setattr(_main, "run_benchmark", fail)
     argv = ["--modules", "Abs", "--batch-sizes", "2", "--no-baseline", *FAST_ARGS]
     assert benchmark_modules.main(argv) == 0
     output = capsys.readouterr().out
@@ -381,6 +394,129 @@ def test_run_benchmark_other_instance_failure():
     assert set(result.comparisons["forward"]) == {"torch", BASELINE}
     # all the samples from the first instance set
     assert all(summary.samples == 6 for summary in result.timings["forward"].values())
+
+
+GiB = 1 << 30
+
+
+def _run_memory_limited(monkeypatch, readings, *, spec=None, instance_sets=3):
+    # memory readings (in GiB, of 128 GiB) before the first set and after each set: a resource name and its free memory
+    readings = iter(readings)
+
+    def memory_info(device):
+        return {resource: (free * GiB, 128 * GiB) for resource, free in next(readings).items()}
+
+    monkeypatch.setattr(_benchmark, "memory_info", memory_info)
+    return run_benchmark(
+        spec or _SPECS["ReLU"],
+        2,
+        implementations={CURRENT: nn},
+        device=DEVICE,
+        cuda_graph=False,
+        timing=TimingConfig(samples=6, min_samples=1, min_sample_time=1e-4, warmup_time=0.0),
+        statistics=StatisticsConfig(),
+        instance_sets=instance_sets,
+    )
+
+
+def _instance_sets(result):
+    # one stratum of samples per benchmarked instance set
+    return len(result.comparisons["forward"]["torch"].strata)
+
+
+@pytest.mark.parametrize("resource", ["device", "container"])
+def test_run_benchmark_memory_limited_instance_sets(monkeypatch, resource):
+    # an instance set takes 22 GiB: another one needs 22 * 1.1 GiB plus the reserve (5% of 128 GiB, 6.4 GiB)
+    readings = [{"device": 100, "container": 100}, {"device": 100, "container": 100}]
+    readings[1][resource] = 78
+    result = _run_memory_limited(monkeypatch, [*readings, *[{"device": 100, "container": 100}] * 2])
+    assert (_instance_sets(result), result.notes, result.errors) == (3, [], {})
+    readings = [{"device": 100, "container": 100}, {"device": 100, "container": 100}]
+    readings[0][resource], readings[1][resource] = 52, 30
+    result = _run_memory_limited(monkeypatch, readings)
+    assert (_instance_sets(result), result.errors) == (1, {})
+    assert result.notes == [
+        f"built 1 of 3 instance sets: another one needs 30.6 GiB of free {resource} memory (including a 6.4 GiB "
+        "reserve), 30.0 GiB free"
+    ]
+
+
+def test_run_benchmark_memory_largest_footprint(monkeypatch):
+    # the first set takes 10 GiB and the second one 40 GiB: a third one needs 40 * 1.1 + 6.4 GiB (50.4 GiB)
+    result = _run_memory_limited(monkeypatch, [{"device": 100}, {"device": 90}, {"device": 50}])
+    assert _instance_sets(result) == 2
+    assert result.notes == [
+        "built 2 of 3 instance sets: another one needs 50.4 GiB of free device memory (including a 6.4 GiB "
+        "reserve), 50.0 GiB free"
+    ]
+
+
+@pytest.mark.parametrize("readings", [[{}] * 4, [{"device": 10}, {"device": 20}, {"device": 30}, {"device": 40}]])
+def test_run_benchmark_memory_unlimited_instance_sets(monkeypatch, readings):
+    # without measurable memory, or when the free memory increases (e.g. freed by another process), all the sets
+    # are built (as long as the reserve is free)
+    result = _run_memory_limited(monkeypatch, readings)
+    assert (_instance_sets(result), result.notes) == (3, [])
+
+
+def test_run_benchmark_memory_limited_and_failing_instance_sets(monkeypatch):
+    # the memory limits the sets to 2, and the second one cannot be built: the note reports the benchmarked sets
+    relu, builds = _SPECS["ReLU"], []
+
+    def warp_factory(namespace):
+        builds.append(namespace)
+        if len(builds) == 2:
+            raise MemoryError("out of memory")
+        return relu.warp(namespace)
+
+    spec = dataclasses.replace(relu, warp=warp_factory)
+    result = _run_memory_limited(monkeypatch, [{"device": 100}, {"device": 90}, {"device": 50}], spec=spec)
+    assert _instance_sets(result) == 1
+    assert result.errors == {f"{CURRENT} (other instance)": "MemoryError: out of memory"}
+    assert result.notes[0].startswith("built 1 of 3 instance sets: another one needs")
+
+
+def test_memory_info():
+    info = _benchmark.memory_info(DEVICE)
+    assert set(info) <= {"device", "container"} and ("device" in info) == wp.get_device(DEVICE).is_cuda
+    assert all(0 <= free <= total for free, total in info.values())
+
+
+@pytest.mark.parametrize(
+    "files, expected",
+    [
+        # cgroup v2: the inactive file cache is not used memory
+        (
+            {"memory.max": "1000\n", "memory.current": "700\n", "memory.stat": "file 300\ninactive_file 200\n"},
+            (500, 1000),
+        ),
+        ({"memory.max": "max\n", "memory.current": "700\n", "memory.stat": "inactive_file 0\n"}, None),
+        # cgroup v1 (with its huge "unlimited" limit)
+        (
+            {
+                "memory/memory.limit_in_bytes": "1000\n",
+                "memory/memory.usage_in_bytes": "1100\n",
+                "memory/memory.stat": "total_inactive_file 50\n",
+            },
+            (0, 1000),
+        ),
+        (
+            {
+                "memory/memory.limit_in_bytes": f"{(1 << 63) - 4096}\n",
+                "memory/memory.usage_in_bytes": "1\n",
+                "memory/memory.stat": "total_inactive_file 0\n",
+            },
+            None,
+        ),
+        # no memory controller
+        ({}, None),
+    ],
+)
+def test_container_memory(tmp_path, files, expected):
+    for name, content in files.items():
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text(content)
+    assert _benchmark.container_memory(tmp_path) == expected
 
 
 @pytest.mark.skipif(not wp.is_cuda_available(), reason="CUDA is not available")
@@ -504,11 +640,11 @@ def test_run_benchmark_randomize_placement(monkeypatch):
 
 
 def test_parse_args_robust():
-    args = benchmark_modules.parse_args(["--device", DEVICE])
+    args = parse_args(["--device", DEVICE])
     assert (args.robust, args.instance_sets) == (False, 2)
-    args = benchmark_modules.parse_args(["--robust", "--device", DEVICE])
-    assert (args.robust, args.instance_sets) == (True, benchmark_modules.ROBUST_INSTANCE_SETS)
-    args = benchmark_modules.parse_args(["--robust", "--instance-sets", "4", "--device", DEVICE])
+    args = parse_args(["--robust", "--device", DEVICE])
+    assert (args.robust, args.instance_sets) == (True, _cli.ROBUST_INSTANCE_SETS)
+    args = parse_args(["--robust", "--instance-sets", "4", "--device", DEVICE])
     assert (args.robust, args.instance_sets) == (True, 4)
 
 
@@ -576,9 +712,9 @@ def test_run_benchmark_keeps_leading_instance_sets():
 
 def test_help_instance_sets(capsys):
     with pytest.raises(SystemExit):
-        benchmark_modules.parse_args(["--help"])
+        parse_args(["--help"])
     help_text = " ".join(capsys.readouterr().out.split())
     # the help of --instance-sets (without the automatic default, since it depends on --robust)
     entry = help_text[help_text.index("--instance-sets INSTANCE_SETS instance sets") : help_text.index("--robust ")]
-    assert entry.endswith(f"(default: 2, or {benchmark_modules.ROBUST_INSTANCE_SETS} with --robust) ")
+    assert entry.endswith(f"(default: 2, or {_cli.ROBUST_INSTANCE_SETS} with --robust) ")
     assert "==SUPPRESS==" not in help_text

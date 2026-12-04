@@ -1,5 +1,24 @@
 # Benchmarks
 
+| File | Contents |
+|:---|:---|
+| `benchmark_modules.py` | Entry point of the [modules benchmark](#modules-benchmark) |
+| `benchmark_models.py` | Entry point of the [models benchmark](#models-benchmark) |
+| `modules/` | Benchmarked modules (`SPECS`, by category) |
+| `models/` | Benchmarked models: their architectures (Warp-NN and PyTorch) and specifications (`SPECS`) |
+| `_specs.py` | Input and module specifications (`InputSpec`, `ModuleSpec`), shared by the modules and models |
+| `_cli.py` | Command line arguments and selection of the specifications, shared by the entry points |
+| `_main.py` | Benchmark loop shared by the entry points: run the selected specifications and write the reports |
+| `_environment.py` | Description of the environment (hardware, software versions, commits) in the report metadata |
+| `_benchmark.py` | Benchmark of a specification at a batch size (instances, measurements and statistics) |
+| `_runners.py` | Forward and backward runners (eager or CUDA graph) of the implementations |
+| `_timing.py` | Interleaved timing of the runners |
+| `_baseline.py` | Export and import of the baseline implementation from a git reference |
+| `_report.py` | Reports (Markdown, HTML, JSON and CSV) |
+
+The entry points only declare what they benchmark (specifications and defaults), so a new benchmark is a new
+`benchmark_<name>.py` that calls `_main.main` with its specifications (e.g. defined in a `<name>/` package).
+
 ## Modules benchmark
 
 `benchmark_modules.py` measures the performance of the forward and backward passes of the warp-nn modules
@@ -11,7 +30,7 @@
 Each module is benchmarked for the batch sizes (number of environments) most commonly used in Isaac Lab tasks:
 `1` (single environment), `50` (play), `4096` (training default), `8192` (large-scale training) and `32768`
 (PPO mini-batch: 4096 environments × 16 rollouts / 2 mini-batches).
-The other input sizes are representative of Isaac Lab policies (see `_specs.py`).
+The other input sizes are representative of Isaac Lab policies (see `modules/specs.py`).
 
 ### Usage
 
@@ -31,8 +50,9 @@ python -m benchmarks.benchmark_modules --help
 ```
 
 The baseline git reference must exist locally (`git fetch origin develop:develop` in CI, or use `--baseline-ref
-origin/develop`). Use `--no-baseline` to compare against PyTorch only, or `--no-pytorch` to compare against the
-baseline only (e.g. to check a performance regression faster).
+origin/develop`). In CI, the pipelines and merge requests of `develop` itself are compared against `main` instead.
+Use `--no-baseline` to compare against PyTorch only, or `--no-pytorch` to compare against the baseline only (e.g. to
+check a performance regression faster).
 
 ### Report
 
@@ -129,24 +149,39 @@ Tips:
   `--min-sample-time 0.04 --samples 60`) for the modules of interest. Running with the baseline equal to the
   current implementation (A/A test) shows the noise floor of the machine.
 
-## Newton actuator networks benchmark
+## Models benchmark
 
-`benchmark_newton_networks.py` compares Warp-NN actuator MLP, LSTM and GRU inference with matching Torch checkpoint
-architectures accepted by Newton's `DriveNeuralMLP`, `DriveNeuralLSTM` and `DriveNeuralGRU`. The LSTM follows Newton's
-`_LSTMNet` reference in `newton/tests/test_actuators.py`. Newton itself is not required.
+`benchmark_models.py` benchmarks the inference of complete custom models in Warp-NN against matching PyTorch models
+and against a baseline warp-nn implementation (as the modules benchmark). Unlike the modules benchmark, which measures
+each Warp-NN module in isolation, it measures whole networks as they are deployed. Only the forward (inference)
+pass is measured: input preparation and output processing are excluded. Recurrent models process one time step from
+preallocated zero states, and their output states are not fed back during timing.
 
 ```bash
-python -m benchmarks.benchmark_newton_networks --format markdown html json csv --output-dir benchmark-results
-python benchmarks/benchmark_newton_networks.py --cuda-graph --modules "*LSTM*"
+python -m benchmarks.benchmark_models --format markdown html json csv --output-dir benchmark-results
+python benchmarks/benchmark_models.py --cuda-graph --models "*LSTM*"
 ```
 
-The MLP has three 32-unit ELU hidden layers and one effort output, with either two current features or six
-history-stacked features. These are representative checkpoints rather than fixed Newton defaults; a single-linear
-MLP also matches Newton's `_build_mlp_onnx` fixture. GRU configurations match the four-feature, four-hidden-unit
-`TestDriveNeuralGRU` fixtures and the stacked `GRUCell` evaluation in `DriveNeuralGRU`: one layer with a linear
-head, and two layers with a Tanh head. GRU output scaling belongs to Newton's effort-writing kernel and is excluded.
-The LSTM has one 8-unit layer and a linear effort decoder. Each evaluation processes
-one time step from preallocated zero states. Batch sizes count actuators. Timing excludes feature preparation,
-history updates, joint indexing, effort scaling and checkpoint loading. Only the forward inference pass is measured.
-The same timing, statistics, device selection and report options as the modules benchmark are available;
-a Warp-NN baseline is disabled. Errors produce a nonzero exit status after writing the reports.
+| Model | Architecture | Mirrors |
+|:---|:---|:---|
+| `Newton MLP` | 2 → 3×32 ELU → 1 | A representative Newton `DriveNeuralMLP` actuator checkpoint |
+| `Newton MLP (history)` | 6 → 3×32 ELU → 1 | The same, with history-stacked features |
+| `Newton MLP (linear reference)` | 2 → 1 | Newton's `_build_mlp_onnx` fixture |
+| `Newton LSTM` | LSTM (2 → 8) → Linear → 1 | Newton's `_LSTMNet` (`DriveNeuralLSTM`) |
+| `Newton GRU` | GRUCell (4 → 4) → Linear → 1 | Newton's `TestDriveNeuralGRU` fixture (`DriveNeuralGRU`) |
+| `Newton GRU (stacked, Tanh head)` | 2 GRUCells (4 → 4) → Linear → Tanh → 1 | The same, stacked with a Tanh head |
+| `H1 policy MLP` | 69 → 3×128 ELU → 19 | Isaac Sim's H1 locomotion policy (`policy.onnx` of its `benchmarks.robot_motion.policy.h1` benchmark) |
+
+The batch size is the number of independent model evaluations (e.g. actuators for the Newton networks, robots for the
+H1 policy). Neither Newton nor Isaac Sim is required: the architectures are rebuilt with random weights.
+
+To benchmark another model, append a `ModuleSpec` (the Warp-NN model, its PyTorch counterpart and its input
+specifications) to `SPECS` in `models/specs.py`. Reusable architectures (`MlpModel`, `LstmModel`, `GruCellModel` and
+their `Torch*` counterparts) are defined in the `models` package. The Warp-NN model must be built from the `nn`
+namespace given to the spec's `warp` factory (the current or the baseline implementation): the architectures provide
+class factories for it (e.g. `mlp_model_class(nn)`).
+
+Models are selected with `--models` (case-insensitive, shell-style name patterns, e.g. `--models "Newton*"`; the
+help lists the models). The other options are the same as the modules benchmark's, including the comparisons
+(`--baseline-ref`, `--no-baseline` and `--no-pytorch`). Errors produce a nonzero exit status after writing the
+reports, except errors of the baseline implementation only (e.g. a model with a module that it does not have yet).

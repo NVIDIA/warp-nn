@@ -225,45 +225,40 @@ coverage-report:
 # Benchmark stage
 # ========================================================================================
 
-# Benchmark the modules (vs PyTorch and vs the baseline branch) and expose the reports (HTML, Markdown, JSON and CSV)
-# in the merge request (exposed artifact). Report only: it does not block merging.
-# It runs on a GPU runner. In merge requests, the eager modules benchmark runs when the library, the benchmarks, the
-# project configuration or the CI configuration change; the checkboxes of the merge request description control the
-# other benchmarks and the options (see .gitlab/merge_request_templates/Default.md):
-#   - [x] Run benchmarks against baseline -> compare the modules against the baseline branch (checked by default in the
-#                                            template; only an unchecked box disables it, passing --no-baseline)
-#   - [ ] Run benchmarks against PyTorch  -> compare the modules against PyTorch (unchecked by default in the template;
-#                                            only an unchecked box disables it, passing --no-pytorch). With both
-#                                            boxes unchecked, no benchmark job runs (including the Newton ones).
-#                                            The Newton benchmark always compares against PyTorch (it has no baseline)
-#   - [ ] Run benchmarks in robust mode   -> pass --robust to all the benchmarks (slower, randomized memory placement)
-#   - [ ] Run CUDA-graph benchmarks       -> run the CUDA graph mode of the modules benchmark (and of the Newton
-#                                            benchmark, if enabled), regardless of the changed files
-#   - [ ] Run Newton benchmarks           -> run the Newton actuator networks benchmark, regardless of the changed files
+# Benchmark the modules and the models (vs the baseline branch and/or vs PyTorch) and expose the reports (HTML,
+# Markdown, JSON and CSV) in the merge request (exposed artifact). Report only: it does not block merging.
+# It runs on a GPU runner. In merge requests, the checkboxes of the merge request description select the benchmarks and
+# their options (see .gitlab/merge_request_templates/Default.md, whose defaults are shown checked):
+#   - [x] Benchmark modules        -> run the modules benchmark (eager mode), regardless of the changed files
+#   - [ ] Benchmark models         -> run the (custom) models benchmark (eager mode), regardless of the changed files
+#   - [x] Compare against baseline -> compare the benchmarks against the baseline branch
+#   - [ ] Compare against PyTorch  -> compare the benchmarks against PyTorch. With neither comparison checked, no
+#                                     benchmark job runs
+#   - [ ] Use robust mode          -> pass --robust to all the benchmarks (slower, randomized memory placement)
+#   - [ ] Use CUDA graphs          -> also run the CUDA graph mode of the checked benchmarks (modules, models)
 # The checkboxes are read when the pipeline is created: after editing the description, run a new pipeline.
 # GitLab only exposes the first 2700 characters of the description to the CI (the template lists the checkboxes first).
 # The rule regexes (RE2) and the grep patterns (ERE) below match the same "- [x] <label>" lines: keep them in sync.
-# On direct commits to the main branches, all the benchmarks are available on demand (manual).
+# On direct commits to the main branches, all the benchmarks are available on demand (manual), against both the
+# baseline branch and PyTorch. Pipelines and merge requests of the baseline branch itself (develop) are compared
+# against main instead.
 
 # Rule fragments of the benchmark jobs
 .benchmark-rules:
-  # merge requests with both comparisons disabled ("Run benchmarks against baseline" and "Run benchmarks against
-  # PyTorch" checkboxes explicitly unchecked): skip all the benchmark jobs (listed first in their rules)
+  # merge requests with neither comparison checked ("Compare against baseline" and "Compare against PyTorch"
+  # checkboxes): skip all the benchmark jobs (listed first in their rules)
   no-comparison:
-    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_DESCRIPTION =~ /(^|\n)[ \t]*[-*+][ \t]*\[[ \t]\][ \t]+Run benchmarks against baseline[ \t]*(\r?\n|$)/ && $CI_MERGE_REQUEST_DESCRIPTION =~ /(^|\n)[ \t]*[-*+][ \t]*\[[ \t]\][ \t]+Run benchmarks against PyTorch[ \t]*(\r?\n|$)/'
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_DESCRIPTION !~ /(^|\n)[ \t]*[-*+][ \t]*\[[xX]\][ \t]+Compare against baseline[ \t]*(\r?\n|$)/ && $CI_MERGE_REQUEST_DESCRIPTION !~ /(^|\n)[ \t]*[-*+][ \t]*\[[xX]\][ \t]+Compare against PyTorch[ \t]*(\r?\n|$)/'
       when: never
-  # merge requests that change the benchmarked code
-  merge-request-changes:
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-      changes: &benchmark-changes
+  # direct commits to the main branches that change the benchmarked code: available on demand (manual), without
+  # blocking the pipeline
+  manual-on-main-branches:
+    - if: $CI_COMMIT_BRANCH == "develop" || $CI_COMMIT_BRANCH == "main"
+      changes:
         - warp_nn/**/*
         - benchmarks/**/*
         - pyproject.toml
         - .gitlab-ci.yml
-  # direct commits to the main branches: available on demand (manual), without blocking the pipeline
-  manual-on-main-branches:
-    - if: $CI_COMMIT_BRANCH == "develop" || $CI_COMMIT_BRANCH == "main"
-      changes: *benchmark-changes
       when: manual
       allow_failure: true
 
@@ -276,39 +271,52 @@ coverage-report:
         echo "WARNING: the merge request description is truncated, checkboxes after its first 2700 characters are ignored"
       fi
 
-# Robust mode: enabled by the "Run benchmarks in robust mode" checkbox of the merge request description
+# Robust mode: enabled by the "Use robust mode" checkbox of the merge request description
 # (checked with grep rather than with rules, since it applies on top of whichever rule selected the job)
 .benchmark-robust-mode:
   before_script:
     - |
       if printf '%s\n' "${CI_MERGE_REQUEST_DESCRIPTION:-}" \
-          | grep -E '^[[:space:]]*[-*+][[:space:]]*\[[xX]\][[:space:]]+Run benchmarks in robust mode[[:space:]]*$' > /dev/null; then
+          | grep -E '^[[:space:]]*[-*+][[:space:]]*\[[xX]\][[:space:]]+Use robust mode[[:space:]]*$' > /dev/null; then
         echo "Robust mode enabled (merge request description checkbox)"
         export BENCHMARK_ARGS="${BENCHMARK_ARGS} --robust"
       fi
 
-# Comparisons of the modules benchmark, against the baseline branch and against PyTorch: each one is disabled only by
-# an explicitly unchecked "Run benchmarks against baseline" or "Run benchmarks against PyTorch" checkbox of the merge
-# request description (a description without the checkbox keeps it enabled). With both boxes unchecked, the benchmark
-# jobs are not created (see the no-comparison rule)
+# Comparisons of the modules and models benchmarks, against the baseline branch and against PyTorch: in merge requests,
+# each one is enabled by its checked "Compare against baseline" or "Compare against PyTorch" checkbox of the merge
+# request description (with neither checked, the benchmark jobs are not created: see the no-comparison rule). Other
+# pipelines (e.g. the manual ones of the main branches) compare against both
 .benchmark-comparisons:
   before_script:
     - |
-      unchecked() {
+      checked() {
         printf '%s\n' "${CI_MERGE_REQUEST_DESCRIPTION:-}" \
-          | grep -E "^[[:space:]]*[-*+][[:space:]]*\[[[:space:]]\][[:space:]]+$1[[:space:]]*$" > /dev/null
+          | grep -E "^[[:space:]]*[-*+][[:space:]]*\[[xX]\][[:space:]]+$1[[:space:]]*$" > /dev/null
       }
-      if unchecked "Run benchmarks against baseline"; then
-        echo "Baseline comparison disabled (merge request description checkbox)"
-        export BENCHMARK_ARGS="${BENCHMARK_ARGS} --no-baseline"
-      else
+      # the baseline branch is not compared against itself: its pipelines and merge requests (whose source branch is
+      # the commit's ref name) are compared against main instead
+      if [ "${CI_COMMIT_REF_NAME:-}" = "${BENCHMARK_BASELINE_REF}" ]; then
+        echo "Pipeline of the baseline branch (${BENCHMARK_BASELINE_REF}): comparing against main instead"
+        export BENCHMARK_BASELINE_REF=main
+      fi
+      baseline=true
+      pytorch=true
+      # (at least one comparison is checked in merge requests: the jobs are not created otherwise, see no-comparison)
+      if [ "${CI_PIPELINE_SOURCE}" = "merge_request_event" ]; then
+        checked "Compare against baseline" || baseline=false
+        checked "Compare against PyTorch" || pytorch=false
+      fi
+      if [ "${baseline}" = true ]; then
         # the baseline implementation is exported from the baseline branch (not fetched by merge request pipelines),
         # fetched as a local branch so that the report columns are labeled with its name (e.g. "Forward vs develop")
         git fetch --quiet --depth=1 origin "+${BENCHMARK_BASELINE_REF}:${BENCHMARK_BASELINE_REF}"
-        if unchecked "Run benchmarks against PyTorch"; then
-          echo "PyTorch comparison disabled (merge request description checkbox)"
-          export BENCHMARK_ARGS="${BENCHMARK_ARGS} --no-pytorch"
-        fi
+      else
+        echo "Baseline comparison disabled (merge request description checkbox)"
+        export BENCHMARK_ARGS="${BENCHMARK_ARGS} --no-baseline"
+      fi
+      if [ "${pytorch}" = false ]; then
+        echo "PyTorch comparison disabled (merge request description checkbox)"
+        export BENCHMARK_ARGS="${BENCHMARK_ARGS} --no-pytorch"
       fi
 
 # Base of the benchmark jobs: each job sets the execution mode (BENCHMARK_ARGS) and its own output directory
@@ -343,7 +351,8 @@ coverage-report:
     expire_in: 30 days
   rules:
     - !reference [.benchmark-rules, no-comparison]
-    - !reference [.benchmark-rules, merge-request-changes]
+    # merge requests: opt-in ("Benchmark modules" checkbox), regardless of the changed files
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_DESCRIPTION =~ /(^|\n)[ \t]*[-*+][ \t]*\[[xX]\][ \t]+Benchmark modules[ \t]*(\r?\n|$)/'
     - !reference [.benchmark-rules, manual-on-main-branches]
 
 # Eager mode (includes the host/launch overhead)
@@ -368,8 +377,8 @@ benchmark-modules-cuda-graph:
     BENCHMARK_ARGS: "--cuda-graph"
   rules:
     - !reference [.benchmark-rules, no-comparison]
-    # merge requests: opt-in ("Run CUDA-graph benchmarks" checkbox), regardless of the changed files
-    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_DESCRIPTION =~ /(^|\n)[ \t]*[-*+][ \t]*\[[xX]\][ \t]+Run CUDA-graph benchmarks[ \t]*(\r?\n|$)/'
+    # merge requests: opt-in ("Benchmark modules" and "Use CUDA graphs" checkboxes), regardless of the changed files
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_DESCRIPTION =~ /(^|\n)[ \t]*[-*+][ \t]*\[[xX]\][ \t]+Benchmark modules[ \t]*(\r?\n|$)/ && $CI_MERGE_REQUEST_DESCRIPTION =~ /(^|\n)[ \t]*[-*+][ \t]*\[[xX]\][ \t]+Use CUDA graphs[ \t]*(\r?\n|$)/'
     - !reference [.benchmark-rules, manual-on-main-branches]
   artifacts:
     expose_as: "Modules benchmark - CUDA graph"
@@ -379,56 +388,58 @@ benchmark-modules-cuda-graph:
       - benchmark-results-cuda-graph/benchmark_modules.json
       - benchmark-results-cuda-graph/benchmark_modules.csv
 
-# Newton actuator networks vs PyTorch (network inference only)
-.benchmark-newton-networks:
+# Custom models (e.g. actuator networks, robot policies) vs PyTorch and vs the baseline branch (model inference only)
+.benchmark-models:
   extends: .benchmark-modules
   before_script:
     - nvidia-smi
     - pip install --upgrade pip
     - pip install -e .[tests]
     - !reference [.benchmark-description-check, before_script]
+    - !reference [.benchmark-comparisons, before_script]
     - !reference [.benchmark-robust-mode, before_script]
   script:
-    - python -m benchmarks.benchmark_newton_networks
+    - python -m benchmarks.benchmark_models
+        --baseline-ref "${BENCHMARK_BASELINE_REF}"
         --device cuda:0
         --format markdown html json csv
         --output-dir "${BENCHMARK_OUTPUT_DIR}"
         ${BENCHMARK_ARGS}
 
-benchmark-newton-networks-eager:
-  extends: .benchmark-newton-networks
+benchmark-models-eager:
+  extends: .benchmark-models
   variables:
-    BENCHMARK_OUTPUT_DIR: benchmark-results-newton-eager
+    BENCHMARK_OUTPUT_DIR: benchmark-results-models-eager
   rules:
     - !reference [.benchmark-rules, no-comparison]
-    # merge requests: opt-in ("Run Newton benchmarks" checkbox), regardless of the changed files
-    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_DESCRIPTION =~ /(^|\n)[ \t]*[-*+][ \t]*\[[xX]\][ \t]+Run Newton benchmarks[ \t]*(\r?\n|$)/'
+    # merge requests: opt-in ("Benchmark models" checkbox), regardless of the changed files
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_DESCRIPTION =~ /(^|\n)[ \t]*[-*+][ \t]*\[[xX]\][ \t]+Benchmark models[ \t]*(\r?\n|$)/'
     - !reference [.benchmark-rules, manual-on-main-branches]
   artifacts:
-    expose_as: "Newton networks benchmark - eager"
+    expose_as: "Models benchmark - eager"
     paths:
-      - benchmark-results-newton-eager/benchmark_newton_networks.html
-      - benchmark-results-newton-eager/benchmark_newton_networks.md
-      - benchmark-results-newton-eager/benchmark_newton_networks.json
-      - benchmark-results-newton-eager/benchmark_newton_networks.csv
+      - benchmark-results-models-eager/benchmark_models.html
+      - benchmark-results-models-eager/benchmark_models.md
+      - benchmark-results-models-eager/benchmark_models.json
+      - benchmark-results-models-eager/benchmark_models.csv
 
-benchmark-newton-networks-cuda-graph:
-  extends: .benchmark-newton-networks
+benchmark-models-cuda-graph:
+  extends: .benchmark-models
   variables:
-    BENCHMARK_OUTPUT_DIR: benchmark-results-newton-cuda-graph
+    BENCHMARK_OUTPUT_DIR: benchmark-results-models-cuda-graph
     BENCHMARK_ARGS: "--cuda-graph"
   rules:
     - !reference [.benchmark-rules, no-comparison]
-    # merge requests: opt-in ("Run Newton benchmarks" and "Run CUDA-graph benchmarks" checkboxes)
-    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_DESCRIPTION =~ /(^|\n)[ \t]*[-*+][ \t]*\[[xX]\][ \t]+Run Newton benchmarks[ \t]*(\r?\n|$)/ && $CI_MERGE_REQUEST_DESCRIPTION =~ /(^|\n)[ \t]*[-*+][ \t]*\[[xX]\][ \t]+Run CUDA-graph benchmarks[ \t]*(\r?\n|$)/'
+    # merge requests: opt-in ("Benchmark models" and "Use CUDA graphs" checkboxes), regardless of the changed files
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_DESCRIPTION =~ /(^|\n)[ \t]*[-*+][ \t]*\[[xX]\][ \t]+Benchmark models[ \t]*(\r?\n|$)/ && $CI_MERGE_REQUEST_DESCRIPTION =~ /(^|\n)[ \t]*[-*+][ \t]*\[[xX]\][ \t]+Use CUDA graphs[ \t]*(\r?\n|$)/'
     - !reference [.benchmark-rules, manual-on-main-branches]
   artifacts:
-    expose_as: "Newton networks benchmark - CUDA graph"
+    expose_as: "Models benchmark - CUDA graph"
     paths:
-      - benchmark-results-newton-cuda-graph/benchmark_newton_networks.html
-      - benchmark-results-newton-cuda-graph/benchmark_newton_networks.md
-      - benchmark-results-newton-cuda-graph/benchmark_newton_networks.json
-      - benchmark-results-newton-cuda-graph/benchmark_newton_networks.csv
+      - benchmark-results-models-cuda-graph/benchmark_models.html
+      - benchmark-results-models-cuda-graph/benchmark_models.md
+      - benchmark-results-models-cuda-graph/benchmark_models.json
+      - benchmark-results-models-cuda-graph/benchmark_models.csv
 
 # ========================================================================================
 # Deploy stage

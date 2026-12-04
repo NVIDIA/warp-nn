@@ -27,7 +27,6 @@ import itertools
 import json
 
 from ._benchmark import BASELINE, CURRENT, PASSES, REFERENCES, TORCH, Result
-from ._specs import CATEGORIES
 
 
 NOT_DIFFERENTIABLE = "—"
@@ -119,11 +118,12 @@ def make_cell(result: Result, pass_: str, reference: str, metadata: dict[str, An
     return Cell(text, state, details)
 
 
-def _group(results: Iterable[Result]) -> list[tuple[str, list[list[Result]]]]:
-    # results grouped by category (in the order of CATEGORIES) and by module (in the order of the results)
+def _group(results: Iterable[Result], metadata: dict[str, Any]) -> list[tuple[str, list[list[Result]]]]:
+    # results grouped by category (in the metadata's category order, then in the order of the results) and by module
+    # (in the order of the results)
     results = list(results)
     groups = []
-    for category in dict.fromkeys((*CATEGORIES, *(result.category for result in results))):
+    for category in dict.fromkeys((*(metadata.get("category_order") or ()), *(result.category for result in results))):
         selected = [result for result in results if result.category == category]
         modules = [list(group) for _, group in itertools.groupby(selected, key=lambda result: result.module)]
         if modules:
@@ -169,6 +169,10 @@ def _legend(metadata: dict[str, Any]) -> str:
     )
 
 
+def _notes(results: Iterable[Result]) -> list[tuple[str, int, str]]:
+    return [(result.module, result.batch_size, note) for result in results for note in result.notes]
+
+
 def _errors(results: Iterable[Result]) -> list[tuple[str, int, str, str]]:
     return [
         (result.module, result.batch_size, key, error) for result in results for key, error in result.errors.items()
@@ -196,7 +200,7 @@ def to_markdown(results: list[Result], metadata: dict[str, Any]) -> str:
         f"{MARKDOWN_MARKERS['same']} no significant difference."
     )
     lines += ["", f"{_legend(metadata)} {markers}", ""]
-    for category, modules in _group(results):
+    for category, modules in _group(results, metadata):
         lines += [f"## {category.capitalize()}", ""]
         lines.append("| Module | Batch size | " + " | ".join(header for _, _, header in columns) + " |")
         lines.append("|:---|---:|" + "---:|" * len(columns))
@@ -214,6 +218,11 @@ def to_markdown(results: list[Result], metadata: dict[str, Any]) -> str:
             f"- {module} (batch size {batch_size}), {key}: `{error.replace('`', chr(39))}`"
             for module, batch_size, key, error in errors
         ]
+        lines.append("")
+    notes = _notes(results)
+    if notes:
+        lines += ["## Notes", ""]
+        lines += [f"- {module} (batch size {batch_size}): {note}" for module, batch_size, note in notes]
         lines.append("")
     return "\n".join(lines)
 
@@ -242,6 +251,7 @@ def _to_dict(result: Result) -> dict[str, Any]:
             for pass_, comparisons in result.comparisons.items()
         },
         "errors": dict(result.errors),
+        "notes": list(result.notes),
     }
 
 
@@ -271,7 +281,7 @@ def to_csv(results: list[Result], metadata: dict[str, Any]) -> str:
     for reference in REFERENCES:
         fields += [f"speedup_vs_{reference}", f"ci_low_vs_{reference}", f"ci_high_vs_{reference}"]
         fields += [f"significant_vs_{reference}"]
-    fields.append("errors")
+    fields += ["errors", "notes"]
     buffer = io.StringIO()
     writer = csv.DictWriter(buffer, fieldnames=fields, lineterminator="\n")
     writer.writeheader()
@@ -293,6 +303,7 @@ def to_csv(results: list[Result], metadata: dict[str, Any]) -> str:
                 row[f"ci_high_vs_{reference}"] = f"{comparison.ci_high:.4f}"
                 row[f"significant_vs_{reference}"] = comparison.significant
             row["errors"] = "; ".join(f"{key}: {error}" for key, error in result.errors.items())
+            row["notes"] = "; ".join(result.notes)
             writer.writerow(row)
     return buffer.getvalue()
 
@@ -343,7 +354,7 @@ def to_html(results: list[Result], metadata: dict[str, Any]) -> str:
         f"<tr><td><b>{escape(key)}</b></td><td>{escape(value)}</td></tr>" for key, value in _metadata_lines(metadata)
     ]
     parts += ["</table>", f'<p class="legend">{escape(_legend(metadata)).replace("`", "")}</p>']
-    for category, modules in _group(results):
+    for category, modules in _group(results, metadata):
         parts += [
             f"<h2>{escape(category.capitalize())}</h2>",
             "<table>",
@@ -368,6 +379,13 @@ def to_html(results: list[Result], metadata: dict[str, Any]) -> str:
         parts += [
             f"<li>{escape(module)} (batch size {batch_size}), {escape(key)}: <code>{escape(error)}</code></li>"
             for module, batch_size, key, error in errors
+        ]
+        parts.append("</ul>")
+    notes = _notes(results)
+    if notes:
+        parts += ["<h2>Notes</h2>", "<ul>"]
+        parts += [
+            f"<li>{escape(module)} (batch size {batch_size}): {escape(note)}</li>" for module, batch_size, note in notes
         ]
         parts.append("</ul>")
     parts += ["</body>", "</html>", ""]
