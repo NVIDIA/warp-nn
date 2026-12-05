@@ -20,9 +20,9 @@ import dataclasses
 import io
 import json
 
-from benchmarks import _report
-from benchmarks._benchmark import Result
-from benchmarks._timing import Comparison, Summary
+from perf._impl import _report
+from perf._impl._benchmark import Result
+from perf._impl._timing import Comparison, Summary
 
 
 METADATA = {

@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Specifications of the custom models benchmarked by :py:mod:`benchmarks.benchmark_models`.
+"""Specifications of the custom models benchmarked by :py:mod:`perf.models`.
 
 Each model is benchmarked end to end (inference only) against a PyTorch counterpart. The model architectures are
 defined in the other sub-modules of this package. To benchmark another model, append a :py:class:`ModuleSpec`
@@ -22,7 +22,7 @@ defined in the other sub-modules of this package. To benchmark another model, ap
 
 from __future__ import annotations
 
-from .._specs import InputSpec, ModuleSpec
+from ..._impl._specs import InputSpec, ModuleSpec
 from .mlp import TorchMlpModel, mlp_model_class
 from .recurrent import TorchGruCellModel, TorchLstmModel, gru_cell_model_class, lstm_model_class
 

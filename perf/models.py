@@ -17,17 +17,18 @@
 Benchmark the inference of custom models (whole networks) in Warp-NN against matching PyTorch models and against a
 baseline Warp-NN implementation (by default, the ``develop`` branch).
 
-Unlike :py:mod:`benchmarks.benchmark_modules`, which measures each Warp-NN module in isolation, this benchmark
+Unlike :py:mod:`perf.modules`, which measures each Warp-NN module in isolation, this benchmark
 measures complete models as they are deployed. Only the forward (inference) pass is measured: input preparation and
 output processing are excluded. Recurrent models receive preallocated zero states and process one time step; their
 output states are not fed back during timing.
 
 Usage from the repository root::
 
-    python -m benchmarks.benchmark_models --format markdown html json csv --output-dir benchmark-results
-    python benchmarks/benchmark_models.py --cuda-graph --models "*LSTM*"
+    python -m perf.models --format markdown html json csv --output-dir benchmark-results
+    python perf/models.py --cuda-graph --models "*LSTM*"
+    python -m perf.models --profile tracy --models "H1*"  # profile instead of benchmarking
 
-The benchmarked models (architectures and specifications) are defined in the ``models`` package.
+The benchmarked models (architectures and specifications) are defined in the :py:mod:`perf.specs.models` package.
 """
 
 from __future__ import annotations
@@ -36,12 +37,12 @@ import pathlib
 import sys
 
 
-if __package__ in (None, ""):  # run as a script (python benchmarks/benchmark_models.py)
+if __package__ in (None, ""):  # run as a script (python perf/models.py)
     sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
-    __package__ = "benchmarks"
+    __package__ = "perf"
 
-from . import _cli, _main
-from .models import SPECS
+from ._impl import _cli, _main
+from .specs.models import SPECS
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -54,7 +55,7 @@ def main(argv: list[str] | None = None) -> int:
     return _main.main(
         argv,
         specs=SPECS,
-        output_name="benchmark_models",
+        output_name="models",
         parse_args=_cli.parse_models_args,
         fail_on_errors=True,
     )

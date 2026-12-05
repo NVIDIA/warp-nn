@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Custom models benchmarked by :py:mod:`benchmarks.benchmark_models`: their architectures (Warp-NN and PyTorch
+"""Custom models benchmarked by :py:mod:`perf.models`: their architectures (Warp-NN and PyTorch
 counterparts) and their specifications (``SPECS``)."""
 
 from .mlp import MlpModel, TorchMlpModel, mlp_model_class

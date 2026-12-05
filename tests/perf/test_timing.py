@@ -21,8 +21,8 @@ import time
 
 import numpy as np
 
-from benchmarks import _timing
-from benchmarks._timing import Measurement, TimingConfig, calibrate, compare, measure, summarize
+from perf._impl import _timing
+from perf._impl._timing import Measurement, TimingConfig, calibrate, compare, measure, summarize
 
 
 def _noop():

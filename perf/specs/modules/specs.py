@@ -27,7 +27,7 @@ import dataclasses
 from types import ModuleType
 import torch
 
-from .._specs import InputSpec, ModuleSpec
+from ..._impl._specs import InputSpec, ModuleSpec
 
 
 FEATURES = 256  # number of features of the element-wise operations and the fully connected layers

@@ -18,11 +18,11 @@ name: pre-commit
 on:
   push:
     branches: [ main, develop ]
-    paths: [ 'docs/**', 'examples/**', 'tests/**', 'warp_nn/**' ]
+    paths: [ 'docs/**', 'examples/**', 'perf/**', 'tests/**', 'warp_nn/**' ]
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     branches: [ main, develop ]
-    paths: [ 'docs/**', 'examples/**', 'tests/**', 'warp_nn/**' ]
+    paths: [ 'docs/**', 'examples/**', 'perf/**', 'tests/**', 'warp_nn/**' ]
 
 jobs:
 

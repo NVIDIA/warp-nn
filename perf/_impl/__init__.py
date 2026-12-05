@@ -13,9 +13,5 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Warp-NN modules (activations, layers and operators) benchmarked by :py:mod:`benchmarks.benchmark_modules`."""
-
-from .specs import SPECS
-
-
-__all__ = ["SPECS"]
+"""Implementation (private) of the benchmarks and profiling, whose entry points are ``perf.modules`` and
+``perf.models``."""

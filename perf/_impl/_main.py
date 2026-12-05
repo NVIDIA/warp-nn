@@ -19,12 +19,13 @@ from __future__ import annotations
 
 import contextlib
 import datetime
+import functools
 import gc
 import pathlib
 import sys
 import tempfile
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 import torch
 
 import warp as wp
@@ -36,6 +37,7 @@ from ._baseline import import_baseline, unload_baseline
 from ._benchmark import BASELINE, CURRENT, Result, StatisticsConfig, describe_error, run_benchmark, warm_up_device
 from ._cli import ParseArgs, benchmark_name, select_specs, spec_categories
 from ._environment import REPOSITORY, collect_metadata
+from ._profiling import PROFILERS, TracyProfiler, run_profile
 from ._report import FORMATS
 from ._specs import ModuleSpec
 from ._timing import TimingConfig
@@ -46,7 +48,8 @@ def _log(message: str) -> None:
 
 
 def _is_failure(error_key: str, *, pytorch: bool) -> bool:
-    # errors are keyed by implementation (e.g. "baseline", "baseline (other instance)") or by pass (e.g. "forward").
+    # errors are keyed by implementation (e.g. "baseline", "baseline (other instance)", or "baseline (forward)" when
+    # profiling) or by pass (e.g. "forward").
     # The errors of the baseline implementation are expected (e.g. a module that it does not have yet), unless it is
     # the only reference (without PyTorch), whose comparisons would then be missing
     baseline = error_key == BASELINE or error_key.startswith(f"{BASELINE} (")
@@ -63,15 +66,17 @@ def main(
 ) -> int:
     """Run the benchmarks of a benchmark entry point (command line interface) and write the reports.
 
-    The global settings modified while benchmarking (Warp's log level, PyTorch's TF32 flags) are restored afterwards.
+    With ``--profile``, the selected specifications are profiled instead (see :py:func:`_profiling.run_profile`),
+    without writing reports. The global settings modified while benchmarking (Warp's log level, PyTorch's TF32 flags)
+    are restored afterwards.
 
     :param argv: The command line arguments (without the program name), or None to use ``sys.argv``.
     :param specs: Specifications of the modules or models to benchmark.
     :param output_name: Report file base name and benchmark entry point name.
     :param parse_args: Command line parser of the benchmark (e.g. :py:func:`_cli.parse_models_args`).
-    :param fail_on_errors: Whether errors result in a nonzero exit status, after writing the reports. Errors of the
-        baseline implementation only (e.g. a module that it does not have yet) are reported but do not fail, unless
-        PyTorch is not benchmarked (the baseline is then the only reference).
+    :param fail_on_errors: Whether errors result in a nonzero exit status, after writing the reports (if any). Errors
+        of the baseline implementation only (e.g. a module that it does not have yet) are reported but do not fail,
+        unless PyTorch is not benchmarked (the baseline is then the only reference).
 
     :return: The exit status.
     """
@@ -106,7 +111,7 @@ def _run(
         print("\n".join(f"{spec.category:<12} {spec.name}" if len(categories) > 1 else spec.name for spec in specs))
         return 0
     # create the output directory before benchmarking, so that an invalid directory does not lose the results
-    if args.output_dir is not None:
+    if args.output_dir is not None and args.profile is None:
         args.output_dir.mkdir(parents=True, exist_ok=True)
     # this script allows TF32 math in PyTorch's matrix multiplications and convolutions (PyTorch itself only allows it
     # in cuDNN convolutions by default), or uses full single precision math like warp-nn (--disable-tf32)
@@ -137,39 +142,46 @@ def _run(
             stack.callback(unload_baseline, destination=directory)
             _log(f"Baseline: {args.baseline_ref} ({baseline_commit})")
         date = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+        if args.profile is None:
+            run = functools.partial(
+                run_benchmark,
+                implementations=implementations,
+                device=args.device,
+                cuda_graph=args.cuda_graph,
+                timing=timing,
+                statistics=statistics,
+                seed=args.seed,
+                instance_sets=args.instance_sets,
+                randomize_placement=args.robust,
+                pytorch=not args.no_pytorch,
+            )
+        else:
+            # the profiling session ends before the baseline is unloaded
+            try:
+                if args.tracy_python:
+                    profiler = stack.enter_context(TracyProfiler(python=True))
+                else:
+                    profiler = stack.enter_context(PROFILERS[args.profile]())
+            except Exception as e:  # e.g. Omniverse Kit not installed (Tracy)
+                _log(f"Unable to start the {args.profile} profiling session: {e}")
+                return 1
+            run = functools.partial(
+                run_profile,
+                implementations=implementations,
+                device=args.device,
+                cuda_graph=args.cuda_graph,
+                profiler=profiler,
+                iterations=args.profile_iterations,
+                seed=args.seed,
+                pytorch=not args.no_pytorch,
+                layers=not args.no_layer_ranges,
+                passes=args.passes,
+            )
         warm_up_device(args.device, args.device_warmup)
-        results: list[Result] = []
-        total, start = len(specs) * len(args.batch_sizes), time.perf_counter()
-        for spec in specs:
-            for batch_size in args.batch_sizes:
-                elapsed = time.perf_counter() - start
-                _log(f"[{len(results) + 1:>4}/{total}] {elapsed:7.1f} s  {spec.category}: {spec.name} ({batch_size})")
-                try:
-                    result = run_benchmark(
-                        spec,
-                        batch_size,
-                        implementations=implementations,
-                        device=args.device,
-                        cuda_graph=args.cuda_graph,
-                        timing=timing,
-                        statistics=statistics,
-                        seed=args.seed,
-                        instance_sets=args.instance_sets,
-                        randomize_placement=args.robust,
-                        pytorch=not args.no_pytorch,
-                    )
-                except Exception as e:  # unexpected failure: report it and keep benchmarking the other modules
-                    result = Result(spec.category, spec.name, batch_size, spec.differentiable)
-                    result.errors["benchmark"] = describe_error(e)
-                for note in result.notes:
-                    _log(f"       note: {note}")
-                for key, error in result.errors.items():
-                    _log(f"       {key}: {error}")
-                results.append(result)
-                # release the memory of the benchmarked modules before the next benchmark
-                gc.collect()
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
+        results = _run_specs(specs, args.batch_sizes, run)
+        if args.profile is not None:
+            _log(f"Profiled {len(specs)} {benchmark_name(output_name)} x {len(args.batch_sizes)} batch sizes")
+            return _exit_status(results, pytorch=not args.no_pytorch, fail_on_errors=fail_on_errors)
         metadata = collect_metadata(args, date=date, baseline_commit=baseline_commit)
         metadata["title"] = f"warp-nn {benchmark_name(output_name)} benchmark"
         # order of the report sections (the categories of the specifications, not only of the benchmarked ones)
@@ -187,5 +199,36 @@ def _run(
         except OSError as e:  # do not lose the results of a long benchmark
             _log(f"Unable to write the report to {path} ({e}), printing it instead")
             print(report)
-    failed = any(_is_failure(key, pytorch=not args.no_pytorch) for result in results for key in result.errors)
+    return _exit_status(results, pytorch=not args.no_pytorch, fail_on_errors=fail_on_errors)
+
+
+def _run_specs(
+    specs: Sequence[ModuleSpec], batch_sizes: Sequence[int], run: Callable[[ModuleSpec, int], Result]
+) -> list[Result]:
+    # run (benchmark or profile) each specification for each batch size, logging the progress, notes and errors
+    results: list[Result] = []
+    total, start = len(specs) * len(batch_sizes), time.perf_counter()
+    for spec in specs:
+        for batch_size in batch_sizes:
+            elapsed = time.perf_counter() - start
+            _log(f"[{len(results) + 1:>4}/{total}] {elapsed:7.1f} s  {spec.category}: {spec.name} ({batch_size})")
+            try:
+                result = run(spec, batch_size)
+            except Exception as e:  # unexpected failure: report it and keep running the other specifications
+                result = Result(spec.category, spec.name, batch_size, spec.differentiable)
+                result.errors["benchmark"] = describe_error(e)
+            for note in result.notes:
+                _log(f"       note: {note}")
+            for key, error in result.errors.items():
+                _log(f"       {key}: {error}")
+            results.append(result)
+            # release the memory of the benchmarked modules before the next benchmark
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+    return results
+
+
+def _exit_status(results: Sequence[Result], *, pytorch: bool, fail_on_errors: bool) -> int:
+    failed = any(_is_failure(key, pytorch=pytorch) for result in results for key in result.errors)
     return int(fail_on_errors and failed)

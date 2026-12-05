@@ -25,9 +25,9 @@ import numpy as np
 import warp as wp
 
 import warp_nn.nn as nn
-from benchmarks._runners import build_torch_runner, build_warp_runner, flatten
-from benchmarks._specs import InputSpec
-from benchmarks.modules import SPECS
+from perf._impl._runners import build_torch_runner, build_warp_runner, flatten
+from perf._impl._specs import InputSpec
+from perf.specs.modules import SPECS
 
 
 DEVICE = "cuda:0" if wp.is_cuda_available() else "cpu"

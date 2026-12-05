@@ -57,6 +57,9 @@ class Runner:
     inputs: list[Any]
     """Input arrays/tensors."""
 
+    module: Any = None
+    """The module (or function) that the passes call, e.g. to annotate its layers when profiling."""
+
 
 def flatten(data: Any) -> list[Any]:
     """Flatten (possibly nested) tuples or lists of arrays/tensors, such as the outputs of a LSTM module.
@@ -148,7 +151,7 @@ def build_torch_runner(spec: ModuleSpec, arrays: list[np.ndarray], *, device: st
         backward = make_backward() if spec.differentiable else None
         if backward is not None:
             backward()
-    return Runner(forward=forward, backward=backward, inputs=inputs)
+    return Runner(forward=forward, backward=backward, inputs=inputs, module=module)
 
 
 def build_warp_runner(
@@ -192,4 +195,4 @@ def build_warp_runner(
         forward = _capture_warp(forward, device)
         if backward is not None:
             backward = _capture_warp(backward, device)
-    return Runner(forward=forward, backward=backward, inputs=inputs)
+    return Runner(forward=forward, backward=backward, inputs=inputs, module=module)

@@ -23,7 +23,7 @@ import sys
 
 import warp as wp
 
-from benchmarks import _baseline
+from perf._impl import _baseline
 
 
 pytestmark = pytest.mark.skipif(shutil.which("git") is None, reason="git is not available")

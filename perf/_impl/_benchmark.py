@@ -41,7 +41,7 @@ CURRENT = "current"  # name of the benchmarked (current) warp-nn implementation
 TORCH = "torch"  # name of the PyTorch implementation (reference)
 BASELINE = "baseline"  # name of the baseline warp-nn implementation (reference)
 REFERENCES = (TORCH, BASELINE)  # implementations the current implementation is compared against
-_SLOW_BUILD_TIME = 1.0  # build time (in seconds) above which the device is warmed up again (for as long)
+SLOW_BUILD_TIME = 1.0  # build time (in seconds) above which the device is warmed up again (for as long)
 _MAX_PADDING = 1 << 22  # maximum size (in bytes) of the random padding allocated before building an instance
 _PADDING_ALIGNMENT = 256  # alignment (in bytes) of the random padding sizes
 # free device memory kept when building more instance sets: a fraction of an instance set's footprint, and the largest
@@ -319,8 +319,8 @@ def run_benchmark(
             f"free {resource} memory (including a {reserve / 2**30:.1f} GiB reserve), {free / 2**30:.1f} GiB free"
         )
     # the device idles (and its clocks drop) during long builds (e.g. compiling kernels), so ramp them up again
-    if time.perf_counter() - start > _SLOW_BUILD_TIME:
-        warm_up_device(device, _SLOW_BUILD_TIME)
+    if time.perf_counter() - start > SLOW_BUILD_TIME:
+        warm_up_device(device, SLOW_BUILD_TIME)
     synchronize = make_synchronize(device)
     # the instance sets share the samples and the time budget (each set measures at least a complete cycle of the
     # orderings of the implementations, so that it is balanced on its own: e.g. 6 rounds for 3 implementations)

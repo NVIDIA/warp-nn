@@ -21,7 +21,8 @@ for the batch sizes (number of environments) most commonly used in Isaac Lab tas
 
 Usage (from the repository root)::
 
-    python -m benchmarks.benchmark_modules [--cuda-graph] [--modules Linear "Conv*"] [--format markdown html] ...
+    python -m perf.modules [--cuda-graph] [--modules Linear "Conv*"] [--format markdown html] ...
+    python -m perf.modules --profile nsys --modules Linear  # profile instead of benchmarking (under nsys profile)
 
 Run with ``--help`` for all the options.
 """
@@ -32,12 +33,12 @@ import pathlib
 import sys
 
 
-if __package__ in (None, ""):  # run as a script (python benchmarks/benchmark_modules.py)
+if __package__ in (None, ""):  # run as a script (python perf/modules.py)
     sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
-    __package__ = "benchmarks"
+    __package__ = "perf"
 
-from . import _cli, _main
-from .modules import SPECS
+from ._impl import _cli, _main
+from .specs.modules import SPECS
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -47,7 +48,7 @@ def main(argv: list[str] | None = None) -> int:
 
     :return: The exit status.
     """
-    return _main.main(argv, specs=SPECS, output_name="benchmark_modules", parse_args=_cli.parse_modules_args)
+    return _main.main(argv, specs=SPECS, output_name="modules", parse_args=_cli.parse_modules_args)
 
 
 if __name__ == "__main__":

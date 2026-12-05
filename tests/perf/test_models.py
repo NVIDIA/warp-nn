@@ -25,8 +25,9 @@ import numpy as np
 import warp as wp
 
 import warp_nn.nn as nn
-from benchmarks import _cli, _main, benchmark_models
-from benchmarks.models import (
+from perf import models
+from perf._impl import _cli, _main
+from perf.specs.models import (
     SPECS,
     GruCellModel,
     LstmModel,
@@ -222,8 +223,8 @@ def test_model_classes_are_built_on_the_given_implementation():
 def test_main_against_baseline(tmp_path):
     # the baseline (here, the committed version of the repository) builds the models with its own modules
     argv = ["--models", "H1*", "Newton GRU", "Newton LSTM", "--baseline-ref", "HEAD", "--no-pytorch", *FAST_ARGS]
-    assert benchmark_models.main([*argv, "--format", "json", "--output-dir", str(tmp_path)]) == 0
-    data = json.loads((tmp_path / "benchmark_models.json").read_text())
+    assert models.main([*argv, "--format", "json", "--output-dir", str(tmp_path)]) == 0
+    data = json.loads((tmp_path / "models.json").read_text())
     assert len(data["results"]) == 3
     assert (data["metadata"]["baseline_ref"], data["metadata"]["pytorch"]) == ("HEAD", False)
     for result in data["results"]:
@@ -238,8 +239,8 @@ def test_main_fails_when_a_model_cannot_be_measured(monkeypatch, tmp_path, capsy
     monkeypatch.setattr(_main, "run_benchmark", fail)
     argv = ["--models", "H1*", "--no-baseline", *FAST_ARGS, "--format", "json"]
     # the report is written before returning the failure status
-    assert benchmark_models.main([*argv, "--output-dir", str(tmp_path)]) == 1
-    assert "RuntimeError: out of memory" in (tmp_path / "benchmark_models.json").read_text()
+    assert models.main([*argv, "--output-dir", str(tmp_path)]) == 1
+    assert "RuntimeError: out of memory" in (tmp_path / "models.json").read_text()
     assert "RuntimeError: out of memory" in capsys.readouterr().err
 
 
@@ -256,7 +257,7 @@ def test_main_ignores_baseline_only_errors(monkeypatch, tmp_path, key, status):
 
     monkeypatch.setattr(_main, "run_benchmark", run)
     argv = ["--models", "H1*", "--no-baseline", *FAST_ARGS, "--format", "json", "--output-dir", str(tmp_path)]
-    assert benchmark_models.main(argv) == status
+    assert models.main(argv) == status
 
 
 @pytest.mark.parametrize("key", ["baseline", "baseline (other instance)", "baseline-like", "current", "forward"])
@@ -268,18 +269,18 @@ def test_is_failure(key, pytorch):
 
 
 def test_main_lists_models(capsys):
-    assert benchmark_models.main(["--list", "--models", "H1*", "newton gru*"]) == 0
+    assert models.main(["--list", "--models", "H1*", "newton gru*"]) == 0
     # names only (the models have a single category)
     assert capsys.readouterr().out.splitlines() == ["Newton GRU", "Newton GRU (stacked, Tanh head)", "H1 policy MLP"]
 
 
 def test_parse_models_args():
-    parse = functools.partial(_cli.parse_models_args, output_name="benchmark_models", specs=SPECS)
+    parse = functools.partial(_cli.parse_models_args, output_name="models", specs=SPECS)
     args = parse(["--models", "H1*", "--device", DEVICE])
     assert args.patterns == ["H1*"] and args.categories is None
     # the same comparisons as the modules benchmark: baseline and PyTorch by default
     assert (args.baseline_ref, args.no_baseline, args.no_pytorch) == ("develop", False, False)
-    assert args.output_name == "benchmark_models"
+    assert args.output_name == "models"
     args = parse(["--baseline-ref", "HEAD", "--no-pytorch", "--device", DEVICE])
     assert (args.baseline_ref, args.no_pytorch) == ("HEAD", True)
     assert parse(["--no-baseline", "--device", DEVICE]).no_baseline is True
@@ -288,21 +289,19 @@ def test_parse_models_args():
 @pytest.mark.parametrize("option", [["--modules", "H1*"], ["--categories", "models"]])
 def test_parse_models_args_rejects_module_selection(option, capsys):
     with pytest.raises(SystemExit):
-        _cli.parse_models_args([*option, "--device", DEVICE], output_name="benchmark_models", specs=SPECS)
+        _cli.parse_models_args([*option, "--device", DEVICE], output_name="models", specs=SPECS)
     assert f"unrecognized arguments: {option[0]}" in capsys.readouterr().err
 
 
 def test_parse_models_args_requires_a_reference(capsys):
     with pytest.raises(SystemExit):
-        _cli.parse_models_args(
-            ["--no-baseline", "--no-pytorch", "--device", DEVICE], output_name="benchmark_models", specs=SPECS
-        )
+        _cli.parse_models_args(["--no-baseline", "--no-pytorch", "--device", DEVICE], output_name="models", specs=SPECS)
     assert "--no-pytorch requires the baseline" in capsys.readouterr().err
 
 
 def test_models_help(capsys):
     with pytest.raises(SystemExit):
-        benchmark_models.main(["--help"])
+        models.main(["--help"])
     help_text = " ".join(capsys.readouterr().out.split())
     assert "--models PATTERN" in help_text and "inference of custom models" in help_text
     assert "--baseline-ref" in help_text and "--no-pytorch" in help_text

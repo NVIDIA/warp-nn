@@ -18,6 +18,7 @@ import pytest
 import argparse
 import dataclasses
 import json
+import pathlib
 import sys
 import types
 import torch
@@ -26,8 +27,9 @@ import numpy as np
 import warp as wp
 
 import warp_nn.nn as nn
-from benchmarks import _benchmark, _cli, _environment, _main, _timing, benchmark_modules
-from benchmarks._benchmark import (
+from perf import modules
+from perf._impl import _benchmark, _cli, _environment, _main, _timing
+from perf._impl._benchmark import (
     BASELINE,
     CURRENT,
     StatisticsConfig,
@@ -37,8 +39,8 @@ from benchmarks._benchmark import (
     run_benchmark,
     warm_up_device,
 )
-from benchmarks._timing import TimingConfig
-from benchmarks.modules import SPECS
+from perf._impl._timing import TimingConfig
+from perf.specs.modules import SPECS
 
 
 DEVICE = "cuda:0" if wp.is_cuda_available() else "cpu"
@@ -51,7 +53,7 @@ CATEGORIES = _cli.spec_categories(SPECS)  # as derived by the benchmark loop
 
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
     """Parse the command line arguments of the modules benchmark."""
-    return _cli.parse_modules_args(argv, output_name="benchmark_modules", specs=SPECS)
+    return _cli.parse_modules_args(argv, output_name="modules", specs=SPECS)
 
 
 def test_describe_error():
@@ -69,6 +71,12 @@ def test_describe_device():
         assert "CUDA driver" in description
     assert _environment.describe_device(wp.get_device("cpu")) == _environment.describe_host()
     assert "logical cores" in _environment.describe_host()
+
+
+def test_repository_is_the_root_of_the_working_tree():
+    # the repository of the benchmarked warp-nn, whose git metadata are reported and whose baseline is exported
+    assert _environment.REPOSITORY == pathlib.Path(__file__).resolve().parents[2]
+    assert (_environment.REPOSITORY / "pyproject.toml").is_file() and (_environment.REPOSITORY / "warp_nn").is_dir()
 
 
 def test_make_synchronize():
@@ -212,27 +220,27 @@ def test_main_tf32(monkeypatch, tmp_path, disable):
     previous = (torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32)
     argv = ["--modules", "Abs", "--batch-sizes", "2", "--no-baseline", *FAST_ARGS, "--format", "json"]
     argv += ["--output-dir", str(tmp_path), *(["--disable-tf32"] if disable else [])]
-    assert benchmark_modules.main(argv) == 0
+    assert modules.main(argv) == 0
     # the flags are set while benchmarking, reported, and restored afterwards
     assert flags == [(not disable, not disable)]
-    assert json.loads((tmp_path / "benchmark_modules.json").read_text())["metadata"]["allow_tf32"] is not disable
+    assert json.loads((tmp_path / "modules.json").read_text())["metadata"]["allow_tf32"] is not disable
     assert (torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32) == previous
 
 
 def test_main_list(capsys):
-    assert benchmark_modules.main(["--list", "--modules", "Linear"]) == 0
+    assert modules.main(["--list", "--modules", "Linear"]) == 0
     assert capsys.readouterr().out.split() == ["layers", "Linear"]
 
 
 @pytest.mark.parametrize("list_", [False, True])
 def test_main_no_match(capsys, list_):
-    assert benchmark_modules.main(["--modules", "NotAModule", *(["--list"] if list_ else [])]) == 1
+    assert modules.main(["--modules", "NotAModule", *(["--list"] if list_ else [])]) == 1
     assert "No modules match the selection" in capsys.readouterr().err
 
 
 def test_main_stdout(capsys):
     argv = ["--modules", "ReLU", "--batch-sizes", "2", "--no-baseline", "--format", "markdown", *FAST_ARGS]
-    assert benchmark_modules.main(argv) == 0
+    assert modules.main(argv) == 0
     output = capsys.readouterr().out
     assert "| **ReLU** | 2 |" in output
     assert "Forward vs PyTorch" in output and "vs baseline" not in output
@@ -241,7 +249,7 @@ def test_main_stdout(capsys):
 def test_main_output_files(tmp_path):
     argv = ["--modules", "Abs", "BitwiseNot", "--batch-sizes", "1", "3", "--no-baseline", *FAST_ARGS]
     argv += ["--format", "markdown", "json", "csv", "html", "--output-dir", str(tmp_path), "--output-name", "report"]
-    assert benchmark_modules.main(argv) == 0
+    assert modules.main(argv) == 0
     assert sorted(path.name for path in tmp_path.iterdir()) == ["report.csv", "report.html", "report.json", "report.md"]
     data = json.loads((tmp_path / "report.json").read_text())
     assert [(result["module"], result["batch_size"]) for result in data["results"]] == [
@@ -259,7 +267,7 @@ def test_main_output_files(tmp_path):
 def test_main_missing_baseline(capsys):
     path = list(sys.path)
     argv = ["--modules", "ReLU", "--baseline-ref", "this-ref-does-not-exist", *FAST_ARGS]
-    assert benchmark_modules.main(argv) == 1
+    assert modules.main(argv) == 1
     assert "--no-baseline" in capsys.readouterr().err
     assert sys.path == path
     assert "warp_nn_baseline" not in sys.modules
@@ -269,7 +277,7 @@ def test_main_baseline_twice(tmp_path):
     # the baseline (here, the committed version of the repository) is imported and unloaded on every run
     argv = ["--modules", "Abs", "--batch-sizes", "2", "--baseline-ref", "HEAD", *FAST_ARGS, "--format", "json"]
     for i in range(2):
-        assert benchmark_modules.main([*argv, "--output-dir", str(tmp_path), "--output-name", f"run{i}"]) == 0
+        assert modules.main([*argv, "--output-dir", str(tmp_path), "--output-name", f"run{i}"]) == 0
         data = json.loads((tmp_path / f"run{i}.json").read_text())
         assert data["metadata"]["baseline_ref"] == "HEAD"
         assert set(data["results"][0]["comparisons"]["forward"]) == {"torch", "baseline"}
@@ -280,12 +288,12 @@ def test_main_baseline_twice(tmp_path):
 def test_main_no_pytorch(tmp_path):
     # the baseline (here, the committed version of the repository) is the only reference
     argv = ["--modules", "Abs", "--batch-sizes", "2", "--baseline-ref", "HEAD", "--no-pytorch", *FAST_ARGS]
-    assert benchmark_modules.main([*argv, "--format", "json", "markdown", "--output-dir", str(tmp_path)]) == 0
-    data = json.loads((tmp_path / "benchmark_modules.json").read_text())
+    assert modules.main([*argv, "--format", "json", "markdown", "--output-dir", str(tmp_path)]) == 0
+    data = json.loads((tmp_path / "modules.json").read_text())
     assert data["metadata"]["pytorch"] is False
     assert set(data["results"][0]["timings"]["forward"]) == {"current", "baseline"}
     assert set(data["results"][0]["comparisons"]["forward"]) == {"baseline"}
-    report = (tmp_path / "benchmark_modules.md").read_text()
+    report = (tmp_path / "modules.md").read_text()
     assert "Forward vs HEAD" in report and "vs PyTorch" not in report
 
 
@@ -332,7 +340,7 @@ def test_main_report_write_failure(capsys, tmp_path):
     (tmp_path / "report.md").mkdir()
     argv = ["--modules", "Abs", "--batch-sizes", "2", "--no-baseline", *FAST_ARGS]
     argv += ["--output-dir", str(tmp_path), "--output-name", "report"]
-    assert benchmark_modules.main(argv) == 0
+    assert modules.main(argv) == 0
     captured = capsys.readouterr()
     assert "Unable to write the report" in captured.err
     assert "| **Abs** | 2 |" in captured.out
@@ -344,7 +352,7 @@ def test_main_unexpected_failure(monkeypatch, capsys):
 
     monkeypatch.setattr(_main, "run_benchmark", fail)
     argv = ["--modules", "Abs", "--batch-sizes", "2", "--no-baseline", *FAST_ARGS]
-    assert benchmark_modules.main(argv) == 0
+    assert modules.main(argv) == 0
     output = capsys.readouterr().out
     assert "| **Abs** | 2 | n/a | n/a |" in output
     assert "Abs (batch size 2), benchmark: `RuntimeError: unexpected`" in output
@@ -653,8 +661,8 @@ def test_parse_args_robust():
 def test_main_robust(tmp_path):
     argv = ["--modules", "Abs", "--batch-sizes", "2", "--no-baseline", "--robust", "--instance-sets", "2", *FAST_ARGS]
     argv += ["--format", "json", "--output-dir", str(tmp_path)]
-    assert benchmark_modules.main(argv) == 0
-    metadata = json.loads((tmp_path / "benchmark_modules.json").read_text())["metadata"]
+    assert modules.main(argv) == 0
+    metadata = json.loads((tmp_path / "modules.json").read_text())["metadata"]
     assert metadata["robust"] is True
     assert "randomized memory placement" in metadata["timing"]
 

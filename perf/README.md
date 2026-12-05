@@ -1,27 +1,29 @@
-# Benchmarks
+# Performance: benchmarks and profiling
 
 | File | Contents |
 |:---|:---|
-| `benchmark_modules.py` | Entry point of the [modules benchmark](#modules-benchmark) |
-| `benchmark_models.py` | Entry point of the [models benchmark](#models-benchmark) |
-| `modules/` | Benchmarked modules (`SPECS`, by category) |
-| `models/` | Benchmarked models: their architectures (Warp-NN and PyTorch) and specifications (`SPECS`) |
-| `_specs.py` | Input and module specifications (`InputSpec`, `ModuleSpec`), shared by the modules and models |
-| `_cli.py` | Command line arguments and selection of the specifications, shared by the entry points |
-| `_main.py` | Benchmark loop shared by the entry points: run the selected specifications and write the reports |
-| `_environment.py` | Description of the environment (hardware, software versions, commits) in the report metadata |
-| `_benchmark.py` | Benchmark of a specification at a batch size (instances, measurements and statistics) |
-| `_runners.py` | Forward and backward runners (eager or CUDA graph) of the implementations |
-| `_timing.py` | Interleaved timing of the runners |
-| `_baseline.py` | Export and import of the baseline implementation from a git reference |
-| `_report.py` | Reports (Markdown, HTML, JSON and CSV) |
+| `modules.py` | Entry point of the [modules benchmark](#modules-benchmark) |
+| `models.py` | Entry point of the [models benchmark](#models-benchmark) |
+| `specs/modules/` | Benchmarked modules (`SPECS`, by category) |
+| `specs/models/` | Benchmarked models: their architectures (Warp-NN and PyTorch) and specifications (`SPECS`) |
+| `_impl/` | Implementation (private), shared by the entry points: |
+| `_impl/_specs.py` | Input and module specifications (`InputSpec`, `ModuleSpec`), shared by the modules and models |
+| `_impl/_cli.py` | Command line arguments and selection of the specifications |
+| `_impl/_main.py` | Benchmark loop: run (or profile) the selected specifications and write the reports |
+| `_impl/_environment.py` | Description of the environment (hardware, software versions, commits) in the report metadata |
+| `_impl/_benchmark.py` | Benchmark of a specification at a batch size (instances, measurements and statistics) |
+| `_impl/_runners.py` | Forward and backward runners (eager or CUDA graph) of the implementations |
+| `_impl/_timing.py` | Interleaved timing of the runners |
+| `_impl/_profiling.py` | [Profiling](#profiling) of the runners with Nsight Systems or Tracy (named ranges, layer annotations) |
+| `_impl/_baseline.py` | Export and import of the baseline implementation from a git reference |
+| `_impl/_report.py` | Reports (Markdown, HTML, JSON and CSV) |
 
 The entry points only declare what they benchmark (specifications and defaults), so a new benchmark is a new
-`benchmark_<name>.py` that calls `_main.main` with its specifications (e.g. defined in a `<name>/` package).
+`<name>.py` that calls `_impl._main.main` with its specifications (e.g. defined in a `specs/<name>/` package).
 
 ## Modules benchmark
 
-`benchmark_modules.py` measures the performance of the forward and backward passes of the warp-nn modules
+`modules.py` measures the performance of the forward and backward passes of the warp-nn modules
 (activations, layers and operators) of the working tree (**current** implementation), against:
 
 - their **PyTorch** counterparts, and
@@ -30,7 +32,7 @@ The entry points only declare what they benchmark (specifications and defaults),
 Each module is benchmarked for the batch sizes (number of environments) most commonly used in Isaac Lab tasks:
 `1` (single environment), `50` (play), `4096` (training default), `8192` (large-scale training) and `32768`
 (PPO mini-batch: 4096 environments × 16 rollouts / 2 mini-batches).
-The other input sizes are representative of Isaac Lab policies (see `modules/specs.py`).
+The other input sizes are representative of Isaac Lab policies (see `specs/modules/specs.py`).
 
 ### Usage
 
@@ -38,15 +40,15 @@ From the repository root (with the `tests` extra installed, which provides PyTor
 
 ```bash
 # all the modules, eager execution, Markdown report on stdout
-python -m benchmarks.benchmark_modules
+python -m perf.modules
 
 # some modules (case-insensitive, shell-style patterns), CUDA graphs, all the report formats
-python -m benchmarks.benchmark_modules --modules Linear "Conv*" LSTM --cuda-graph \
+python -m perf.modules --modules Linear "Conv*" LSTM --cuda-graph \
     --format markdown json csv html --output-dir benchmark-results
 
 # list the modules, and all the options
-python -m benchmarks.benchmark_modules --list
-python -m benchmarks.benchmark_modules --help
+python -m perf.modules --list
+python -m perf.modules --help
 ```
 
 The baseline git reference must exist locally (`git fetch origin develop:develop` in CI, or use `--baseline-ref
@@ -151,15 +153,15 @@ Tips:
 
 ## Models benchmark
 
-`benchmark_models.py` benchmarks the inference of complete custom models in Warp-NN against matching PyTorch models
+`models.py` benchmarks the inference of complete custom models in Warp-NN against matching PyTorch models
 and against a baseline warp-nn implementation (as the modules benchmark). Unlike the modules benchmark, which measures
 each Warp-NN module in isolation, it measures whole networks as they are deployed. Only the forward (inference)
 pass is measured: input preparation and output processing are excluded. Recurrent models process one time step from
 preallocated zero states, and their output states are not fed back during timing.
 
 ```bash
-python -m benchmarks.benchmark_models --format markdown html json csv --output-dir benchmark-results
-python benchmarks/benchmark_models.py --cuda-graph --models "*LSTM*"
+python -m perf.models --format markdown html json csv --output-dir benchmark-results
+python perf/models.py --cuda-graph --models "*LSTM*"
 ```
 
 | Model | Architecture | Mirrors |
@@ -176,12 +178,126 @@ The batch size is the number of independent model evaluations (e.g. actuators fo
 H1 policy). Neither Newton nor Isaac Sim is required: the architectures are rebuilt with random weights.
 
 To benchmark another model, append a `ModuleSpec` (the Warp-NN model, its PyTorch counterpart and its input
-specifications) to `SPECS` in `models/specs.py`. Reusable architectures (`MlpModel`, `LstmModel`, `GruCellModel` and
-their `Torch*` counterparts) are defined in the `models` package. The Warp-NN model must be built from the `nn`
-namespace given to the spec's `warp` factory (the current or the baseline implementation): the architectures provide
-class factories for it (e.g. `mlp_model_class(nn)`).
+specifications) to `SPECS` in `specs/models/specs.py`. Reusable architectures (`MlpModel`, `LstmModel`, `GruCellModel`
+and their `Torch*` counterparts) are defined in the `specs/models` package. The Warp-NN model must be built from the
+`nn` namespace given to the spec's `warp` factory (the current or the baseline implementation): the architectures
+provide class factories for it (e.g. `mlp_model_class(nn)`).
 
 Models are selected with `--models` (case-insensitive, shell-style name patterns, e.g. `--models "Newton*"`; the
 help lists the models). The other options are the same as the modules benchmark's, including the comparisons
 (`--baseline-ref`, `--no-baseline` and `--no-pytorch`). Errors produce a nonzero exit status after writing the
 reports, except errors of the baseline implementation only (e.g. a model with a module that it does not have yet).
+
+## Profiling
+
+Both entry points can profile the selected modules or models instead of benchmarking them (`--profile`), with
+**NVIDIA Nsight Systems** (`nsys`) or **Tracy** (`tracy`, through Omniverse Kit's profiler). The selection, batch sizes,
+implementations (PyTorch, current and baseline, with `--no-pytorch` and `--no-baseline`, which can be combined to
+profile the current implementation alone), `--device`, `--cuda-graph` and `--seed` options apply. The timing,
+statistics and output options are ignored: no report is written.
+
+For each module/model and batch size, one instance of each implementation is built, then each pass of each
+implementation is run once (warmup) and for `--profile-iterations` (10 by default) iterations. Each iteration is in its
+own named range and ends with a device synchronization, so that the range spans its whole execution. The execution
+order is (with N iterations):
+
+```text
+1. build (before the capture range, without ranges), one implementation after the other:
+   torch      forward, forward recorded for the backward pass (autograd graph), backward
+   current    forward (compiling/loading the kernels), forward recorded for the backward pass (tape), backward
+   baseline   same as current
+   (with --cuda-graph, each implementation also captures its graphs, running a few more passes, before the next one)
+2. profiling (in the capture range and the "<name> [<batch size>]" range), pass by pass:
+   forward    torch: warmup + N iterations, then current: warmup + N, then baseline: warmup + N
+   backward   torch: warmup + N iterations, then current: warmup + N, then baseline: warmup + N
+```
+
+So the implementations of a pass are next to each other in the timeline. The backward iterations replay the backward
+pass of the forward pass recorded when building (PyTorch's `retain_graph=True`, warp-nn's tape): they do not run a
+forward pass. `--passes` selects the profiled passes (e.g. `--passes forward`; the builds still run both),
+`--no-pytorch` and `--no-baseline` the profiled implementations, and the modules/models that are not differentiable
+have no backward pass: the order of the remaining steps is the same.
+
+In eager forward passes, the calls of the submodules (layers) of the modules and models are also annotated (warp-nn and
+PyTorch), unless `--no-layer-ranges` is set. The annotations add a little host overhead (e.g. they disable PyTorch's
+fast path of module calls), and the replays of CUDA graphs and the backward passes do not call the submodules (no layer
+ranges).
+
+| Range | Contents |
+|:---|:---|
+| `<name> [<batch size>]` | All the passes of all the implementations of a module/model, for a batch size |
+| `<name> [<batch size>] / <implementation> / <pass>` | One iteration of a pass of an implementation (`torch`, `current` or `baseline`) |
+| `<name> [<batch size>] / <implementation> / <layer> (<class>)` | One call of a submodule (e.g. `mlp.0 (Linear)`), nested in the iterations |
+
+The range names are fully qualified (rather than relative to their parent range), so that the profilers' summaries,
+which aggregate the ranges by name, give the statistics of each module/model, batch size, implementation and pass (or
+layer).
+
+### Nsight Systems
+
+The ranges are NVTX ranges (emitted with PyTorch's NVTX bindings: no extra dependency), recorded when running under
+`nsys profile` (a warning is printed otherwise):
+
+```bash
+# whole run in a single report (the builds, e.g. kernel compilation, are between the profiled ranges)
+nsys profile --trace=cuda,nvtx,osrt \
+    python -m perf.models --profile nsys --models "Newton*" --batch-sizes 4096
+
+# one report per module/model and batch size, excluding the builds
+nsys profile --trace=cuda,nvtx,osrt --capture-range=cudaProfilerApi --capture-range-end=repeat \
+    python -m perf.modules --profile nsys --modules Linear LSTM
+
+# statistics of the ranges (e.g. median time per iteration and per layer of each implementation)
+nsys stats --report nvtx_sum report1.nsys-rep
+```
+
+The reports are written to the current directory as `report<n>.nsys-rep`, numbered from the first unused number (one
+report per module/model and batch size with `--capture-range-end=repeat`, in the order of the profiling). The profiled
+work of each module/model and batch size is surrounded by a CUDA profiler API capture range
+(`cudaProfilerStart`/`cudaProfilerStop`). With `--capture-range=cudaProfilerApi`, use `--capture-range-end=repeat`:
+nsys's default (`stop-shutdown`) terminates the process after the first module/model.
+
+The CPU device (`--device cpu`) can also be profiled: the NVTX ranges only require a PyTorch build with CUDA support
+(PyTorch's CPU-only builds do not have the NVTX bindings), and the capture ranges require CUDA. On a machine with CUDA,
+the capture ranges initialize it (creating a context on the default GPU, before the first one), so
+`--capture-range=cudaProfilerApi` works as with a CUDA device. Without CUDA, the capture ranges are skipped (with a
+warning): profile the whole run, without `--capture-range=cudaProfilerApi`, e.g. with `nsys profile --trace=nvtx,osrt`.
+
+To inspect a report in the Nsight Systems GUI, open it with `nsys-ui` (installed with Nsight Systems, e.g.
+`/opt/nvidia/nsight-systems/<version>/bin/nsys-ui`), or copy it to a machine with Nsight Systems and open it with
+*File > Open*:
+
+```bash
+nsys-ui report1.nsys-rep
+```
+
+In the *Timeline View*, expand the Python process: the **NVTX** row of its main thread shows the ranges (nested as
+above), and the **CUDA HW** rows show the kernels and memory operations on the device, with the NVTX ranges projected
+onto them (the device time of each range). Right-click a range and select *Zoom into Selection* to zoom on a
+module/model, an implementation's iterations or a single iteration. The *Events View* and the *Stats System View* (e.g.
+*NVTX Range Summary*, *CUDA GPU Kernel Summary*) at the bottom give the same statistics as `nsys stats`.
+
+### Tracy
+
+The ranges are Tracy zones, emitted with the profiler of an Omniverse Kit application (`carb.profiler`), which the
+profiling session starts with the Tracy backend. It requires Omniverse Kit (`pip install omniverse-kit
+--extra-index-url https://pypi.nvidia.com`, accepting its EULA, e.g. with `OMNI_KIT_ACCEPT_EULA=yes`) and a Tracy
+client: download and unzip [tracy_bin](https://omnipackages.nvidia.com/packages/cloudfront/tracy_bin) version 0.11.1
+(or 0.9.1 if you get protocol compatibility issues when connecting).
+
+1. Launch `./Tracy` and click on *Connect*.
+2. Run the benchmark with `--profile tracy`, e.g.:
+
+    ```bash
+    python -m perf.models --profile tracy --models "H1*" --batch-sizes 4096
+    ```
+
+The zones are host (CPU) zones: the iteration zones include the device execution (the device synchronization), but
+the kernels are not shown. With `--tracy-python`, the Python function calls (of the main thread) are recorded instead,
+in the capture ranges only (the profiled work of each module/model and batch size, without the builds): carb's Python
+profiling drops the zones begun from Python, so the named zones (ranges) are not recorded, and Python profiling adds a
+large host overhead. Setting `CARB_PROFILING_PYTHON=1` is not supported: it has no effect once Kit is imported (and the
+zones lose their names when it is set before). At the end, the session waits 2 seconds before stopping the Tracy
+profiler, so that the client completes the capture (e.g. fetching the zone names, which are shown as `???` otherwise).
+The Kit application is not shut down (its shutdown terminates the process, losing the exit status): it is released when
+the process exits.

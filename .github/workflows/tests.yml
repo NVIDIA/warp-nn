@@ -24,12 +24,14 @@ on:
     branches: [ main, develop ]
     paths:
     - 'warp_nn/**'
+    - 'perf/**'
     - 'tests/**'
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     branches: [ main, develop ]
     paths:
     - 'warp_nn/**'
+    - 'perf/**'
     - 'tests/**'
   schedule:
     - cron: "9 9 * * 6"  # every Saturday at 9:09 UTC

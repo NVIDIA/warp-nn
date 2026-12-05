@@ -32,7 +32,7 @@ import warp as wp
 import warp_nn
 
 
-REPOSITORY = pathlib.Path(__file__).resolve().parents[1]
+REPOSITORY = pathlib.Path(__file__).resolve().parents[2]
 
 
 def _git_output(*args: str) -> str:

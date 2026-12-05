@@ -256,7 +256,7 @@ coverage-report:
     - if: $CI_COMMIT_BRANCH == "develop" || $CI_COMMIT_BRANCH == "main"
       changes:
         - warp_nn/**/*
-        - benchmarks/**/*
+        - perf/**/*
         - pyproject.toml
         - .gitlab-ci.yml
       when: manual
@@ -341,7 +341,7 @@ coverage-report:
     - !reference [.benchmark-comparisons, before_script]
     - !reference [.benchmark-robust-mode, before_script]
   script:
-    - python -m benchmarks.benchmark_modules
+    - python -m perf.modules
         --baseline-ref "${BENCHMARK_BASELINE_REF}"
         --format markdown html json csv
         --output-dir "${BENCHMARK_OUTPUT_DIR}"
@@ -364,10 +364,10 @@ benchmark-modules-eager:
     expose_as: "Modules benchmark - eager"
     # literal paths (expose_as does not allow variables): keep them in sync with BENCHMARK_OUTPUT_DIR
     paths:
-      - benchmark-results-eager/benchmark_modules.html
-      - benchmark-results-eager/benchmark_modules.md
-      - benchmark-results-eager/benchmark_modules.json
-      - benchmark-results-eager/benchmark_modules.csv
+      - benchmark-results-eager/modules.html
+      - benchmark-results-eager/modules.md
+      - benchmark-results-eager/modules.json
+      - benchmark-results-eager/modules.csv
 
 # CUDA graph mode (replays captured graphs: no host overhead)
 benchmark-modules-cuda-graph:
@@ -383,10 +383,10 @@ benchmark-modules-cuda-graph:
   artifacts:
     expose_as: "Modules benchmark - CUDA graph"
     paths:
-      - benchmark-results-cuda-graph/benchmark_modules.html
-      - benchmark-results-cuda-graph/benchmark_modules.md
-      - benchmark-results-cuda-graph/benchmark_modules.json
-      - benchmark-results-cuda-graph/benchmark_modules.csv
+      - benchmark-results-cuda-graph/modules.html
+      - benchmark-results-cuda-graph/modules.md
+      - benchmark-results-cuda-graph/modules.json
+      - benchmark-results-cuda-graph/modules.csv
 
 # Custom models (e.g. actuator networks, robot policies) vs PyTorch and vs the baseline branch (model inference only)
 .benchmark-models:
@@ -399,7 +399,7 @@ benchmark-modules-cuda-graph:
     - !reference [.benchmark-comparisons, before_script]
     - !reference [.benchmark-robust-mode, before_script]
   script:
-    - python -m benchmarks.benchmark_models
+    - python -m perf.models
         --baseline-ref "${BENCHMARK_BASELINE_REF}"
         --device cuda:0
         --format markdown html json csv
@@ -418,10 +418,10 @@ benchmark-models-eager:
   artifacts:
     expose_as: "Models benchmark - eager"
     paths:
-      - benchmark-results-models-eager/benchmark_models.html
-      - benchmark-results-models-eager/benchmark_models.md
-      - benchmark-results-models-eager/benchmark_models.json
-      - benchmark-results-models-eager/benchmark_models.csv
+      - benchmark-results-models-eager/models.html
+      - benchmark-results-models-eager/models.md
+      - benchmark-results-models-eager/models.json
+      - benchmark-results-models-eager/models.csv
 
 benchmark-models-cuda-graph:
   extends: .benchmark-models
@@ -436,10 +436,10 @@ benchmark-models-cuda-graph:
   artifacts:
     expose_as: "Models benchmark - CUDA graph"
     paths:
-      - benchmark-results-models-cuda-graph/benchmark_models.html
-      - benchmark-results-models-cuda-graph/benchmark_models.md
-      - benchmark-results-models-cuda-graph/benchmark_models.json
-      - benchmark-results-models-cuda-graph/benchmark_models.csv
+      - benchmark-results-models-cuda-graph/models.html
+      - benchmark-results-models-cuda-graph/models.md
+      - benchmark-results-models-cuda-graph/models.json
+      - benchmark-results-models-cuda-graph/models.csv
 
 # ========================================================================================
 # Deploy stage
