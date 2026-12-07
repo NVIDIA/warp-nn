@@ -341,7 +341,7 @@ coverage-report:
     - !reference [.benchmark-comparisons, before_script]
     - !reference [.benchmark-robust-mode, before_script]
   script:
-    - python -m perf.modules
+    - python -m perf.modules benchmark
         --baseline-ref "${BENCHMARK_BASELINE_REF}"
         --format markdown html json csv
         --output-dir "${BENCHMARK_OUTPUT_DIR}"
@@ -399,7 +399,7 @@ benchmark-modules-cuda-graph:
     - !reference [.benchmark-comparisons, before_script]
     - !reference [.benchmark-robust-mode, before_script]
   script:
-    - python -m perf.models
+    - python -m perf.models benchmark
         --baseline-ref "${BENCHMARK_BASELINE_REF}"
         --device cuda:0
         --format markdown html json csv

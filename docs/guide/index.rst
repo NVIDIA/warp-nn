@@ -6,4 +6,5 @@ User Guide
 
     installation
     basics
+    benchmark-profile/index
     changelog

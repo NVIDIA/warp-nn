@@ -54,11 +54,24 @@ tests = [
   "pytest-cov",
   "torch",
 ]
+# benchmarking and profiling (`perf` package of the repository)
+benchmark = [
+  "torch",
+]
+profile-nsys = [
+  "nvtx",
+  "torch",
+]
+profile-tracy = [
+  "omniverse-kit; python_version == '3.12' and sys_platform != 'darwin'",  # wheels: Python 3.12, Linux/Windows
+  "torch",
+]
 docs = [
   "myst-parser",
   "nvidia-sphinx-theme",
   "sphinx-autobuild",
   "sphinx-copybutton",
+  "sphinx-design",
 ]
 
 # ---------------------------------------------------------------------

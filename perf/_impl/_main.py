@@ -35,7 +35,7 @@ import warp_nn.nn
 
 from ._baseline import import_baseline, unload_baseline
 from ._benchmark import BASELINE, CURRENT, Result, StatisticsConfig, describe_error, run_benchmark, warm_up_device
-from ._cli import ParseArgs, benchmark_name, select_specs, spec_categories
+from ._cli import BENCHMARK, ParseArgs, benchmark_name, select_specs, spec_categories
 from ._environment import REPOSITORY, collect_metadata
 from ._profiling import PROFILERS, TracyProfiler, run_profile
 from ._report import FORMATS
@@ -64,16 +64,16 @@ def main(
     parse_args: ParseArgs,
     fail_on_errors: bool = False,
 ) -> int:
-    """Run the benchmarks of a benchmark entry point (command line interface) and write the reports.
+    """Run an entry point (command line interface): benchmark the specifications and write the reports, or profile them.
 
-    With ``--profile``, the selected specifications are profiled instead (see :py:func:`_profiling.run_profile`),
-    without writing reports. The global settings modified while benchmarking (Warp's log level, PyTorch's TF32 flags)
-    are restored afterwards.
+    With the ``benchmark`` command, the selected specifications are benchmarked and the reports are written. With the
+    ``profile`` command, they are profiled instead (see :py:func:`_profiling.run_profile`), without writing reports.
+    The global settings modified while running (Warp's log level, PyTorch's TF32 flags) are restored afterwards.
 
     :param argv: The command line arguments (without the program name), or None to use ``sys.argv``.
-    :param specs: Specifications of the modules or models to benchmark.
-    :param output_name: Report file base name and benchmark entry point name.
-    :param parse_args: Command line parser of the benchmark (e.g. :py:func:`_cli.parse_models_args`).
+    :param specs: Specifications of the modules or models to benchmark or profile.
+    :param output_name: Report file base name and entry point name.
+    :param parse_args: Command line parser of the entry point (e.g. :py:func:`_cli.parse_models_args`).
     :param fail_on_errors: Whether errors result in a nonzero exit status, after writing the reports (if any). Errors
         of the baseline implementation only (e.g. a module that it does not have yet) are reported but do not fail,
         unless PyTorch is not benchmarked (the baseline is then the only reference).
@@ -110,21 +110,14 @@ def _run(
         # the category only distinguishes the specifications of a benchmark with several categories
         print("\n".join(f"{spec.category:<12} {spec.name}" if len(categories) > 1 else spec.name for spec in specs))
         return 0
+    benchmark = args.command == BENCHMARK
     # create the output directory before benchmarking, so that an invalid directory does not lose the results
-    if args.output_dir is not None and args.profile is None:
+    if benchmark and args.output_dir is not None:
         args.output_dir.mkdir(parents=True, exist_ok=True)
     # this script allows TF32 math in PyTorch's matrix multiplications and convolutions (PyTorch itself only allows it
     # in cuDNN convolutions by default), or uses full single precision math like warp-nn (--disable-tf32)
     torch.backends.cuda.matmul.allow_tf32 = not args.disable_tf32
     torch.backends.cudnn.allow_tf32 = not args.disable_tf32
-    timing = TimingConfig(
-        samples=args.samples,
-        min_samples=args.min_samples,
-        min_sample_time=args.min_sample_time,
-        max_time=args.max_time,
-        warmup_time=args.warmup_time,
-    )
-    statistics = StatisticsConfig(confidence=args.confidence, min_effect=args.min_effect)
     with contextlib.ExitStack() as stack:
         implementations = {CURRENT: warp_nn.nn}
         baseline_commit = None
@@ -141,15 +134,20 @@ def _run(
             # undo the import (module caches and search path) before removing the directory
             stack.callback(unload_baseline, destination=directory)
             _log(f"Baseline: {args.baseline_ref} ({baseline_commit})")
-        date = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
-        if args.profile is None:
+        if benchmark:
             run = functools.partial(
                 run_benchmark,
                 implementations=implementations,
                 device=args.device,
                 cuda_graph=args.cuda_graph,
-                timing=timing,
-                statistics=statistics,
+                timing=TimingConfig(
+                    samples=args.samples,
+                    min_samples=args.min_samples,
+                    min_sample_time=args.min_sample_time,
+                    max_time=args.max_time,
+                    warmup_time=args.warmup_time,
+                ),
+                statistics=StatisticsConfig(confidence=args.confidence, min_effect=args.min_effect),
                 seed=args.seed,
                 instance_sets=args.instance_sets,
                 randomize_placement=args.robust,
@@ -161,9 +159,9 @@ def _run(
                 if args.tracy_python:
                     profiler = stack.enter_context(TracyProfiler(python=True))
                 else:
-                    profiler = stack.enter_context(PROFILERS[args.profile]())
+                    profiler = stack.enter_context(PROFILERS[args.profiler]())
             except Exception as e:  # e.g. Omniverse Kit not installed (Tracy)
-                _log(f"Unable to start the {args.profile} profiling session: {e}")
+                _log(f"Unable to start the {args.profiler} profiling session: {e}")
                 return 1
             run = functools.partial(
                 run_profile,
@@ -179,9 +177,10 @@ def _run(
             )
         warm_up_device(args.device, args.device_warmup)
         results = _run_specs(specs, args.batch_sizes, run)
-        if args.profile is not None:
+        if not benchmark:
             _log(f"Profiled {len(specs)} {benchmark_name(output_name)} x {len(args.batch_sizes)} batch sizes")
             return _exit_status(results, pytorch=not args.no_pytorch, fail_on_errors=fail_on_errors)
+        date = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
         metadata = collect_metadata(args, date=date, baseline_commit=baseline_commit)
         metadata["title"] = f"warp-nn {benchmark_name(output_name)} benchmark"
         # order of the report sections (the categories of the specifications, not only of the benchmarked ones)

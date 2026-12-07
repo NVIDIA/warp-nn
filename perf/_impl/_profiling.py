@@ -44,6 +44,7 @@ from types import ModuleType
 import torch
 
 import numpy as np
+import warp as wp
 
 from ._benchmark import PASSES, SLOW_BUILD_TIME, TORCH, Result, describe_error, make_synchronize, warm_up_device
 from ._runners import Runner, build_torch_runner, build_warp_runner
@@ -108,6 +109,14 @@ def _warn(message: str) -> None:
     print(f"Warning: {message}", file=sys.stderr, flush=True)
 
 
+def _no_op(*args: Any) -> None:
+    pass
+
+
+def _session_not_started(*args: Any) -> None:
+    raise RuntimeError("The Nsight Systems profiling session is not started (use the profiler as a context manager)")
+
+
 class NsysProfiler(Profiler):
     """NVIDIA Nsight Systems: NVTX ranges and CUDA profiler API capture ranges.
 
@@ -116,53 +125,80 @@ class NsysProfiler(Profiler):
     building the implementations (e.g. compiling kernels), so that ``nsys profile --capture-range=cudaProfilerApi``
     only collects the profiled work.
 
-    The profiled device can be a CPU: the NVTX ranges only require a PyTorch build with CUDA support, and the capture
-    ranges require CUDA (they are skipped, with a warning, when it is not available).
+    The NVTX ranges are emitted with the ``nvtx`` package (as Warp's ``wp.ScopedTimer(use_nvtx=True)``), and the
+    capture ranges with Warp's CUDA profiler API (``wp.cuda_profiler_start``/``wp.cuda_profiler_stop``, on the
+    current CUDA device), or with PyTorch's for Warp versions before 1.17. The profiled device can be a CPU: the
+    capture ranges require CUDA (they are skipped, with a warning, when it is not available).
+
+    :raises RuntimeError: When entering, if the ``nvtx`` package is not installed, or when emitting ranges without
+        having entered the profiling session.
     """
 
     name = "nsys"
-    _capture: bool = True  # whether the capture ranges are emitted (CUDA is available), set when entering
+    # NVTX ranges and CUDA profiler API, set when entering (the profiling session must be started before emitting)
+    _push: Callable[[str], None] = staticmethod(_session_not_started)
+    _pop: Callable[[], None] = staticmethod(_session_not_started)
+    _start: Callable[[], None] = staticmethod(_session_not_started)
+    _stop: Callable[[], None] = staticmethod(_session_not_started)
 
     def __enter__(self) -> NsysProfiler:
-        # PyTorch's CPU-only builds do not have the NVTX bindings (``torch.cuda.nvtx`` then falls back to a stub that
-        # raises on every call)
-        if not hasattr(torch._C, "_nvtx"):
-            raise RuntimeError("PyTorch is built without CUDA support, which provides the NVTX bindings")
-        self._capture = torch.cuda.is_available()
+        try:
+            import nvtx
+        except ImportError as e:
+            raise RuntimeError(
+                "Unable to import the `nvtx` package, which emits the NVTX ranges: install it with the `profile-nsys` "
+                "extra or `pip install nvtx`"
+            ) from e
+        self._push, self._pop = nvtx.push_range, nvtx.pop_range
+        no_capture = None  # reason why there are no capture ranges
+        if hasattr(wp, "cuda_profiler_start"):  # Warp >= 1.17
+            if wp.is_cuda_available():
+                device = wp.get_cuda_device()  # (the capture ranges are started and stopped in the same CUDA context)
+                self._start = functools.partial(wp.cuda_profiler_start, device)
+                self._stop = functools.partial(wp.cuda_profiler_stop, device)
+            else:
+                no_capture = "CUDA is not available"
+        elif torch.cuda.is_available():
+            self._start, self._stop = torch.cuda.profiler.start, torch.cuda.profiler.stop
+        elif wp.is_cuda_available():
+            no_capture = "PyTorch is built without CUDA support (needed for the capture ranges with Warp < 1.17)"
+        else:
+            no_capture = "CUDA is not available"
+        if no_capture is not None:
+            self._start = self._stop = _no_op
         # environment variable set by ``nsys profile`` in the profiled process
         if "NSYS_PROFILING_SESSION_ID" not in os.environ:
-            trace = "cuda,nvtx,osrt" if self._capture else "nvtx,osrt"
+            trace = "nvtx,osrt" if no_capture else "cuda,nvtx,osrt"
             _warn(
                 "not running under Nsight Systems: the NVTX ranges are not recorded "
                 f"(run under e.g. `nsys profile --trace={trace}`)"
             )
-        if not self._capture:
+        if no_capture is not None:
             _warn(
-                "CUDA is not available: there are no CUDA profiler API capture ranges "
+                f"{no_capture}: there are no CUDA profiler API capture ranges "
                 "(do not use `nsys profile --capture-range=cudaProfilerApi`)"
             )
         return self
 
     def push(self, name: str) -> None:
-        torch.cuda.nvtx.range_push(name)
+        self._push(name)
 
     def pop(self) -> None:
-        torch.cuda.nvtx.range_pop()
+        self._pop()
 
     def start_capture(self) -> None:
-        if self._capture:
-            torch.cuda.profiler.start()
+        self._start()
 
     def stop_capture(self) -> None:
-        if self._capture:
-            torch.cuda.profiler.stop()
+        self._stop()
 
 
-# Omniverse Kit settings of the Tracy profiler backend, besides the capture mask (``/app/profilerMask``, set from the
-# zones' mask). carb's events and tasking channels are disabled. The GPU settings only annotate Kit's own (RTX
+# Omniverse Kit settings of the Tracy profiler backend. The profiler does not capture from the start (excluding Kit's
+# startup): the capture mask, ignoring ``/app/profilerMask``, is 0 until set from the zones' mask at the start of the
+# session. carb's events and tasking channels are disabled. The GPU settings only annotate Kit's own (RTX
 # renderer) GPU work: the CUDA kernels of the profiled passes are not shown
 TRACY_KIT_SETTINGS = (
-    "--/app/profileFromStart=true",
+    "--/app/profileFromStart=false",
     "--/app/profilerBackend=tracy",
     "--/plugins/carb.profiler-tracy.plugin/fibersAsThreads=false",
     "--/profiler/channels/carb.events/enabled=false",
@@ -171,12 +207,11 @@ TRACY_KIT_SETTINGS = (
     "--/profiler/gpu=true",
     "--/profiler/gpu/tracyInject/enabled=true",
     "--/profiler/gpu/tracyInject/msBetweenClockCalibration=0",
-    "--/rtx/addTileGpuAnnotations=true",
 )
 _TRACY_PLUGIN = "carb.profiler-tracy.plugin"
 _KIT_INSTALL_HINT = (
-    "install Omniverse Kit with `pip install omniverse-kit --extra-index-url https://pypi.nvidia.com` "
-    "and accept its EULA (e.g. with OMNI_KIT_ACCEPT_EULA=yes)"
+    "Omniverse Kit requires Python 3.12 on Linux or Windows: install it with the `profile-tracy` extra or "
+    "`pip install omniverse-kit`, and accept its EULA (e.g. with OMNI_KIT_ACCEPT_EULA=yes)"
 )
 
 
@@ -210,7 +245,7 @@ class TracyProfiler(Profiler):
         self._python = python
         self._app = None
         self._carb_profiler: ModuleType | None = None
-        self._interface = None  # Tracy profiler interface (Python profiling)
+        self._interface = None  # Tracy profiler interface
 
     def __enter__(self) -> TracyProfiler:
         if self._app is not None:
@@ -223,39 +258,38 @@ class TracyProfiler(Profiler):
             except Exception as e:  # e.g. not installed, or EULA not accepted (non-interactive EULA prompt)
                 raise RuntimeError(f"Unable to import Omniverse Kit ({describe_error(e)}): {_KIT_INSTALL_HINT}") from e
             app = KitApp()
-            app.startup([*TRACY_KIT_SETTINGS, f"--/app/profilerMask={self._mask}"])
+            app.startup(list(TRACY_KIT_SETTINGS))
             import carb.profiler
         finally:
             sys.stdout, sys.stderr = streams
+        interface = carb.profiler.acquire_profiler_interface(plugin_name=_TRACY_PLUGIN)
+        if interface is None:
+            raise RuntimeError(f"The Tracy profiler is not available (the `{_TRACY_PLUGIN}` plugin is not loaded)")
         if self._python:
             # the Python function calls are recorded through the profiler interface (CARB_PROFILING_PYTHON=1 has no
             # effect once Kit is imported, and the zones lose their names when it is set before), for this (main) thread
-            interface = carb.profiler.acquire_profiler_interface(plugin_name=_TRACY_PLUGIN)
-            if interface is None:
-                raise RuntimeError("Unable to record the Python function calls: the Tracy profiler is not available")
             interface.ensure_thread()
-            self._interface = interface
-        self._app, self._carb_profiler = app, carb.profiler
+        # start capturing (otherwise the zones are not recorded)
+        interface.set_capture_mask(self._mask)
+        self._app, self._carb_profiler, self._interface = app, carb.profiler, interface
         return self
 
     def __exit__(self, *exc_info: Any) -> None:
-        app, carb_profiler, interface = self._app, self._carb_profiler, self._interface
+        app, interface = self._app, self._interface
         self._app = self._carb_profiler = self._interface = None
         if app is None:
             return
-        if interface is not None:  # (e.g. if the session ends in a capture range)
+        if self._python:  # (e.g. if the session ends in a capture range)
             interface.set_python_profiling_enabled(False)
         # process the pending events, let the connected client complete the capture, then stop the Tracy profiler
         # (flushing the zones). The application is not shut down: ``KitApp.shutdown`` terminates the process (with a
         # zero exit status, losing the status of the benchmark), and the framework is released when the interpreter
         # exits anyway
         app.update()
-        profiler = carb_profiler.acquire_profiler_interface(plugin_name=_TRACY_PLUGIN)
-        if profiler is not None:
-            time.sleep(self._flush_time)
-            profiler.set_capture_mask(0)
-            profiler.end(0)
-            profiler.shutdown()
+        time.sleep(self._flush_time)
+        interface.set_capture_mask(0)
+        interface.end(0)
+        interface.shutdown()
 
     def _check_session(self) -> None:
         if self._carb_profiler is None:
@@ -276,11 +310,11 @@ class TracyProfiler(Profiler):
             self._carb_profiler.end(self._mask)
 
     def start_capture(self) -> None:
-        if self._interface is not None:
+        if self._python and self._interface is not None:
             self._interface.set_python_profiling_enabled(True)
 
     def stop_capture(self) -> None:
-        if self._interface is not None:
+        if self._python and self._interface is not None:
             self._interface.set_python_profiling_enabled(False)
 
 

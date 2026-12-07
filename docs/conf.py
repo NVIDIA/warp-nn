@@ -62,6 +62,7 @@ extensions = [
     # third-party extensions
     "myst_parser",
     "sphinx_copybutton",
+    "sphinx_design",
 ]
 
 # Generate links to the documentation of objects in external projects

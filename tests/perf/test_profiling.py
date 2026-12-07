@@ -15,8 +15,10 @@
 
 import pytest
 
+import argparse
 import functools
 import io
+import re
 import sys
 import types
 import torch
@@ -125,15 +127,26 @@ def test_profilers_are_registered_by_name():
     assert _profiling.PROFILERS == {"nsys": _profiling.NsysProfiler, "tracy": _profiling.TracyProfiler}
 
 
-def _fake_nsys(monkeypatch, *, cuda: bool) -> list:
-    # record the NVTX and CUDA profiler API calls, independently of the PyTorch build (e.g. CPU-only) and of the devices
+def _fake_nsys(monkeypatch, *, cuda: bool, warp_profiler_api: bool = True, torch_cuda: bool | None = None) -> list:
+    # record the NVTX (``nvtx`` package) and CUDA profiler API (Warp's, or PyTorch's for Warp versions before 1.17)
+    # calls, independently of the installed packages and of the devices. PyTorch's CUDA availability defaults to
+    # Warp's (``cuda``): a CPU-only PyTorch build on a machine with CUDA has ``torch_cuda=False``
     calls = []
-    monkeypatch.setattr(torch._C, "_nvtx", object(), raising=False)
-    monkeypatch.setattr(torch.cuda.nvtx, "range_push", lambda name: calls.append(("push", name)))
-    monkeypatch.setattr(torch.cuda.nvtx, "range_pop", lambda: calls.append(("pop",)))
-    monkeypatch.setattr(torch.cuda.profiler, "start", lambda: calls.append(("start",)))
-    monkeypatch.setattr(torch.cuda.profiler, "stop", lambda: calls.append(("stop",)))
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: cuda)
+    fake_nvtx = types.ModuleType("nvtx")
+    fake_nvtx.push_range = lambda name: calls.append(("push", name))
+    fake_nvtx.pop_range = lambda: calls.append(("pop",))
+    monkeypatch.setitem(sys.modules, "nvtx", fake_nvtx)
+    monkeypatch.setattr(wp, "is_cuda_available", lambda: cuda)
+    monkeypatch.setattr(wp, "get_cuda_device", lambda: "cuda:0")
+    if warp_profiler_api:
+        monkeypatch.setattr(wp, "cuda_profiler_start", lambda device: calls.append(("start", device)), raising=False)
+        monkeypatch.setattr(wp, "cuda_profiler_stop", lambda device: calls.append(("stop", device)), raising=False)
+    else:
+        monkeypatch.delattr(wp, "cuda_profiler_start", raising=False)
+        monkeypatch.delattr(wp, "cuda_profiler_stop", raising=False)
+    monkeypatch.setattr(torch.cuda.profiler, "start", lambda: calls.append(("start", "torch")))
+    monkeypatch.setattr(torch.cuda.profiler, "stop", lambda: calls.append(("stop", "torch")))
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: cuda if torch_cuda is None else torch_cuda)
     return calls
 
 
@@ -146,15 +159,17 @@ def test_nsys_profiler(monkeypatch, capsys, session):
         monkeypatch.setenv("NSYS_PROFILING_SESSION_ID", session)
     with _profiling.NsysProfiler() as profiler, profiler.capture(), profiler.range("range"):
         pass
-    assert calls == [("start",), ("push", "range"), ("pop",), ("stop",)]
+    # the capture range is started and stopped with Warp's CUDA profiler API (not PyTorch's), on the CUDA device
+    assert calls == [("start", "cuda:0"), ("push", "range"), ("pop",), ("stop", "cuda:0")]
     # warn that the ranges are not recorded outside of Nsight Systems
     err = capsys.readouterr().err
     assert ("not running under Nsight Systems" in err) is (session is None)
-    assert "CUDA is not available" not in err
+    assert "capture ranges" not in err
 
 
-def test_nsys_profiler_without_cuda(monkeypatch, capsys):
-    calls = _fake_nsys(monkeypatch, cuda=False)
+@pytest.mark.parametrize("warp_profiler_api", [True, False])
+def test_nsys_profiler_without_cuda(monkeypatch, capsys, warp_profiler_api):
+    calls = _fake_nsys(monkeypatch, cuda=False, warp_profiler_api=warp_profiler_api)
     monkeypatch.setenv("NSYS_PROFILING_SESSION_ID", "1234")
     with _profiling.NsysProfiler() as profiler, profiler.capture(), profiler.range("range"):
         pass
@@ -163,11 +178,38 @@ def test_nsys_profiler_without_cuda(monkeypatch, capsys):
     assert "CUDA is not available: there are no CUDA profiler API capture ranges" in capsys.readouterr().err
 
 
-def test_nsys_profiler_requires_nvtx_bindings(monkeypatch):
-    monkeypatch.delattr(torch._C, "_nvtx", raising=False)
-    with pytest.raises(RuntimeError, match="PyTorch is built without CUDA support"):
+def test_nsys_profiler_falls_back_to_torch_profiler_api(monkeypatch):
+    # Warp versions before 1.17 do not have the CUDA profiler API
+    calls = _fake_nsys(monkeypatch, cuda=True, warp_profiler_api=False)
+    monkeypatch.setenv("NSYS_PROFILING_SESSION_ID", "1234")
+    with _profiling.NsysProfiler() as profiler, profiler.capture(), profiler.range("range"):
+        pass
+    assert calls == [("start", "torch"), ("push", "range"), ("pop",), ("stop", "torch")]
+
+
+def test_nsys_profiler_fallback_with_cpu_only_torch(monkeypatch, capsys):
+    # with Warp versions before 1.17, the capture ranges require a CUDA build of PyTorch, even if CUDA is available
+    calls = _fake_nsys(monkeypatch, cuda=True, warp_profiler_api=False, torch_cuda=False)
+    monkeypatch.setenv("NSYS_PROFILING_SESSION_ID", "1234")
+    with _profiling.NsysProfiler() as profiler, profiler.capture(), profiler.range("range"):
+        pass
+    assert calls == [("push", "range"), ("pop",)]
+    err = capsys.readouterr().err
+    assert "PyTorch is built without CUDA support" in err
+    assert "CUDA is not available" not in err
+
+
+def test_nsys_profiler_requires_nvtx(monkeypatch):
+    monkeypatch.setitem(sys.modules, "nvtx", None)  # (``import nvtx`` raises ImportError)
+    with pytest.raises(RuntimeError, match="Unable to import the `nvtx` package"):
         with _profiling.NsysProfiler():
             pass
+
+
+@pytest.mark.parametrize("emit", [lambda p: p.push("range"), lambda p: p.pop(), lambda p: p.start_capture()])
+def test_nsys_profiler_requires_session(emit):
+    with pytest.raises(RuntimeError, match="The Nsight Systems profiling session is not started"):
+        emit(_profiling.NsysProfiler())
 
 
 class _FakeKit:
@@ -231,22 +273,22 @@ class _FakeKit:
             monkeypatch.setitem(sys.modules, name, module)
 
 
-_STARTUP = ("startup", [*_profiling.TRACY_KIT_SETTINGS, "--/app/profilerMask=2"])
-_ACQUIRE = ("acquire", "carb.profiler-tracy.plugin")
-_STOP = [("sleep", 1.5), ("set_capture_mask", 0), ("interface end", 0), ("interface shutdown",)]
+_STARTUP = [("startup", list(_profiling.TRACY_KIT_SETTINGS)), ("acquire", "carb.profiler-tracy.plugin")]
+_STOP = [("update",), ("sleep", 1.5), ("set_capture_mask", 0), ("interface end", 0), ("interface shutdown",)]
 
 
-@pytest.mark.parametrize("interface", [True, False])
-def test_tracy_profiler(monkeypatch, interface):
-    kit = _FakeKit(monkeypatch, interface=interface)
+def test_tracy_profiler(monkeypatch):
+    kit = _FakeKit(monkeypatch)
     monkeypatch.setattr(_profiling.time, "sleep", lambda seconds: kit.calls.append(("sleep", seconds)))
     streams = sys.stdout, sys.stderr
     profiler = _profiling.TracyProfiler(mask=2, flush_time=1.5)
     with profiler:
         # the standard streams replaced by Kit are restored
         assert (sys.stdout, sys.stderr) == streams
-        # the zones' mask is the capture mask of the application (otherwise the zones would not be recorded)
-        assert kit.calls == [_STARTUP]
+        # the profiler does not capture from Kit's startup: the capture starts with the session, with the zones' mask
+        # as the capture mask (otherwise the zones would not be recorded)
+        assert kit.calls == [*_STARTUP, ("set_capture_mask", 2)]
+        assert "--/app/profileFromStart=false" in _profiling.TRACY_KIT_SETTINGS
         assert not any("profilerMask" in setting for setting in _profiling.TRACY_KIT_SETTINGS)
         del kit.calls[:]
         with profiler.capture(), profiler.range("outer"), profiler.range("inner"):
@@ -256,7 +298,7 @@ def test_tracy_profiler(monkeypatch, interface):
         del kit.calls[:]
     # the connected client completes the capture (if any), then the Tracy profiler is stopped, but the application is
     # not shut down (which would terminate the process)
-    expected = [("update",), _ACQUIRE, *(_STOP if interface else [])]
+    expected = _STOP
     assert kit.calls == expected
     # ending the session again does nothing
     profiler.__exit__(None, None, None)
@@ -268,7 +310,7 @@ def test_tracy_profiler_records_python_calls_in_capture_ranges(monkeypatch):
     monkeypatch.setattr(_profiling.time, "sleep", lambda seconds: kit.calls.append(("sleep", seconds)))
     profiler = _profiling.TracyProfiler(mask=2, flush_time=1.5, python=True)
     with profiler:
-        assert kit.calls == [_STARTUP, _ACQUIRE, ("ensure_thread",)]
+        assert kit.calls == [*_STARTUP, ("ensure_thread",), ("set_capture_mask", 2)]
         del kit.calls[:]
         # the Python function calls are only recorded in the capture ranges, and no zone is begun (carb would drop it)
         with profiler.range("outside"), profiler.capture(), profiler.range("inside"):
@@ -279,16 +321,15 @@ def test_tracy_profiler_records_python_calls_in_capture_ranges(monkeypatch):
     assert kit.calls == [
         ("set_python_profiling_enabled", True),
         ("set_python_profiling_enabled", False),
-        ("update",),
-        _ACQUIRE,
         *_STOP,
     ]
 
 
-def test_tracy_profiler_python_calls_require_the_tracy_profiler(monkeypatch):
+@pytest.mark.parametrize("python", [False, True])
+def test_tracy_profiler_requires_the_tracy_profiler(monkeypatch, python):
     _FakeKit(monkeypatch, interface=False)
-    profiler = _profiling.TracyProfiler(python=True)
-    with pytest.raises(RuntimeError, match="Unable to record the Python function calls"):
+    profiler = _profiling.TracyProfiler(python=python)
+    with pytest.raises(RuntimeError, match="The Tracy profiler is not available"):
         profiler.__enter__()
 
 
@@ -575,31 +616,57 @@ def test_run_profile_rejects_invalid_passes(passes, got):
 # --- command line
 
 
+def parse_profile_args(argv: list[str]) -> argparse.Namespace:
+    """Parse the command line arguments of the models entry point (``profile`` command)."""
+    return _cli.parse_models_args(["profile", *argv], output_name="models", specs=MODEL_SPECS)
+
+
 def test_parse_profiling_args():
-    parse = functools.partial(_cli.parse_models_args, output_name="models", specs=MODEL_SPECS)
-    args = parse(["--device", DEVICE])
-    assert (args.profile, args.profile_iterations, args.no_layer_ranges) == (None, 10, False)
+    args = parse_profile_args(["--profiler", "tracy", "--device", DEVICE])
+    assert (args.command, args.profiler) == ("profile", "tracy")
+    assert (args.profile_iterations, args.no_layer_ranges) == (10, False)
     assert args.passes == ["forward", "backward"]
-    args = parse(["--device", DEVICE, "--profile", "tracy", "--profile-iterations", "3", "--no-layer-ranges"])
-    assert (args.profile, args.profile_iterations, args.no_layer_ranges) == ("tracy", 3, True)
-    assert args.passes == ["forward", "backward"]
-    args = parse(["--device", DEVICE, "--profile", "tracy", "--passes", "backward"])
+    args = parse_profile_args(
+        ["--profiler", "tracy", "--device", DEVICE, "--profile-iterations", "3", "--no-layer-ranges"]
+    )
+    assert (args.profiler, args.profile_iterations, args.no_layer_ranges) == ("tracy", 3, True)
+    args = parse_profile_args(["--profiler", "tracy", "--device", DEVICE, "--passes", "backward"])
     assert args.passes == ["backward"] and not args.tracy_python
-    assert parse(["--device", DEVICE, "--profile", "tracy", "--tracy-python"]).tracy_python
+    assert parse_profile_args(["--profiler", "tracy", "--device", DEVICE, "--tracy-python"]).tracy_python
     # Nsight Systems also profiles the CPU device
-    assert parse(["--device", "cpu", "--profile", "nsys"]).profile == "nsys"
+    assert parse_profile_args(["--profiler", "nsys", "--device", "cpu"]).profiler == "nsys"
+    # Nsight Systems by default, and the profiler can follow the options with several values
+    assert parse_profile_args(["--device", DEVICE]).profiler == "nsys"
+    args = parse_profile_args(["--models", "H1*", "--batch-sizes", "2", "--profiler", "tracy", "--device", DEVICE])
+    assert (args.patterns, args.batch_sizes, args.profiler) == (["H1*"], [2], "tracy")
+    # the current implementation can be profiled alone (nothing is compared)
+    args = parse_profile_args(["--profiler", "nsys", "--no-pytorch", "--no-baseline", "--device", DEVICE])
+    assert (args.no_pytorch, args.no_baseline) == (True, True)
+    # the shared execution options
+    args = parse_profile_args(
+        ["--profiler", "nsys", "--device-warmup", "0", "--seed", "3", "--disable-tf32", "--device", DEVICE]
+    )
+    assert (args.device_warmup, args.seed, args.disable_tf32) == (0.0, 3, True)
 
 
 @pytest.mark.parametrize(
     "argv, message",
     [
-        (["--profile", "tracy", "--profile-iterations", "0"], "--profile-iterations must be positive"),
-        (["--profile", "other"], "invalid choice: 'other'"),
-        (["--passes", "forward"], "--passes requires --profile"),
-        (["--tracy-python"], "--tracy-python requires --profile tracy"),
-        (["--profile", "nsys", "--tracy-python"], "--tracy-python requires --profile tracy"),
-        (["--profile", "tracy", "--passes", "other"], "invalid choice: 'other'"),
-        (["--profile", "tracy", "--passes"], "expected at least one argument"),
+        (["profile", "--profiler", "tracy", "--profile-iterations", "0"], "--profile-iterations must be positive"),
+        (["profile", "--profiler", "other"], "invalid choice: 'other'"),
+        (["profile", "--tracy-python"], "--tracy-python requires --profiler tracy"),
+        (["profile", "--profiler", "nsys", "--tracy-python"], "--tracy-python requires --profiler tracy"),
+        (["profile", "--profiler", "tracy", "--passes", "other"], "invalid choice: 'other'"),
+        (["profile", "--profiler", "tracy", "--passes"], "expected at least one argument"),
+        (["profile", "--profiler", "nsys", "--device-warmup", "-1"], "--device-warmup must be non-negative"),
+        (["profile", "--profiler", "nsys", "--batch-sizes", "0"], "--batch-sizes must be positive"),
+        # the profiling options are not benchmark options
+        (["benchmark", "--passes", "forward"], "unrecognized arguments: --passes"),
+        (["benchmark", "--tracy-python"], "unrecognized arguments: --tracy-python"),
+        (["benchmark", "--profile-iterations", "2"], "unrecognized arguments: --profile-iterations"),
+        # a command is required
+        ([], "the following arguments are required: {benchmark,profile}"),
+        (["--modules", "Linear"], "invalid choice:"),
     ],
 )
 def test_parse_profiling_args_errors(argv, message, capsys):
@@ -608,15 +675,47 @@ def test_parse_profiling_args_errors(argv, message, capsys):
     assert message in capsys.readouterr().err
 
 
-def test_help_describes_profiling(capsys):
+@pytest.mark.parametrize(
+    "option",
+    [
+        ["--output-dir", "reports"],
+        ["--output-name", "a/b"],
+        ["--format", "json"],
+        ["--samples", "0"],
+        ["--confidence", "2"],
+        ["--min-sample-time", "0"],
+        ["--robust"],
+    ],
+)
+def test_parse_profiling_args_rejects_benchmark_options(option, capsys):
+    # the timing, statistics and output options are not used when profiling: they are not accepted (nor validated)
+    with pytest.raises(SystemExit):
+        parse_profile_args(["--profiler", "nsys", *option, "--device", DEVICE])
+    assert f"unrecognized arguments: {option[0]}" in capsys.readouterr().err
+
+
+def test_help_describes_commands(capsys):
     with pytest.raises(SystemExit):
         modules.main(["--help"])
     help_text = " ".join(capsys.readouterr().out.split())
-    assert "--profile {nsys,tracy}" in help_text and "--profile-iterations" in help_text
+    assert "{benchmark,profile}" in help_text and "Benchmark or profile the forward and backward passes" in help_text
+    assert "time the implementations and report their speedups" in help_text
+    assert "run the implementations under a profiler" in help_text
+
+
+def test_help_describes_profiling(capsys):
+    with pytest.raises(SystemExit):
+        modules.main(["profile", "--help"])
+    help_text = " ".join(capsys.readouterr().out.split())
+    assert "--profiler {nsys,tracy}" in help_text and "--profile-iterations" in help_text
     assert "--no-layer-ranges" in help_text
     assert "--passes {forward,backward} [{forward,backward} ...]" in help_text
-    assert "profiled passes (default: forward backward)" in help_text
+    assert "profiled passes (default: forward backward)" in help_text and "==SUPPRESS==" not in help_text
     assert "--tracy-python" in help_text
+    assert "--device-warmup" in help_text and "--seed" in help_text
+    # no benchmark options
+    for option in ("--samples", "--confidence", "--robust", "--format", "--output-dir"):
+        assert option not in help_text
 
 
 PROFILE_ARGS = ["--batch-sizes", "2", "--profile-iterations", "1", "--device-warmup", "0", "--device", DEVICE]
@@ -627,11 +726,11 @@ def test_main_profiles_instead_of_benchmarking(monkeypatch, tmp_path, capsys, pr
     recording = RecordingProfiler()
     monkeypatch.setitem(_profiling.PROFILERS, profiler, lambda: recording)
     monkeypatch.setattr(_main, "run_benchmark", None)  # not benchmarked
-    output_dir = tmp_path / "reports"
-    argv = ["--profile", profiler, "--models", "H1*", "Newton LSTM", "--no-baseline", *PROFILE_ARGS]
-    assert models.main([*argv, "--output-dir", str(output_dir)]) == 0
-    # no report (nor output directory), and the profiling session is ended
-    assert not output_dir.exists() and capsys.readouterr().out == ""
+    monkeypatch.chdir(tmp_path)
+    argv = ["profile", "--profiler", profiler, "--models", "H1*", "Newton LSTM", "--no-baseline", *PROFILE_ARGS]
+    assert models.main(argv) == 0
+    # no report, and the profiling session is ended
+    assert not any(tmp_path.iterdir()) and capsys.readouterr().out == ""
     assert recording.sessions == ["enter", "exit"]
     spec_ranges = [name for depth, name in recording.tree() if depth == 0]
     assert spec_ranges == ["Newton LSTM [2]", "H1 policy MLP [2]"]
@@ -641,7 +740,17 @@ def test_main_profiles_instead_of_benchmarking(monkeypatch, tmp_path, capsys, pr
 def test_main_profiles_against_baseline(monkeypatch):
     recording = RecordingProfiler()
     monkeypatch.setitem(_profiling.PROFILERS, "tracy", lambda: recording)
-    argv = ["--profile", "tracy", "--modules", "Linear", "--baseline-ref", "HEAD", "--no-pytorch", *PROFILE_ARGS]
+    argv = [
+        "profile",
+        "--profiler",
+        "tracy",
+        "--modules",
+        "Linear",
+        "--baseline-ref",
+        "HEAD",
+        "--no-pytorch",
+        *PROFILE_ARGS,
+    ]
     argv += ["--no-layer-ranges"]
     assert modules.main(argv) == 0
     assert recording.ranges() == ["Linear [2]"] + [
@@ -652,7 +761,7 @@ def test_main_profiles_against_baseline(monkeypatch):
 def test_main_profiles_the_current_implementation_alone(monkeypatch):
     recording = RecordingProfiler()
     monkeypatch.setitem(_profiling.PROFILERS, "tracy", lambda: recording)
-    argv = ["--profile", "tracy", "--modules", "Linear", "--no-pytorch", "--no-baseline", *PROFILE_ARGS]
+    argv = ["profile", "--profiler", "tracy", "--modules", "Linear", "--no-pytorch", "--no-baseline", *PROFILE_ARGS]
     assert modules.main(argv) == 0
     assert recording.ranges() == ["Linear [2]", "Linear [2] / current / forward", "Linear [2] / current / backward"]
 
@@ -667,7 +776,7 @@ def test_main_profiles_python_calls_with_tracy(monkeypatch, python):
 
     monkeypatch.setitem(_profiling.PROFILERS, "tracy", make_profiler)
     monkeypatch.setattr(_main, "TracyProfiler", make_profiler)
-    argv = ["--profile", "tracy", "--modules", "Linear", "--no-baseline", *PROFILE_ARGS]
+    argv = ["profile", "--profiler", "tracy", "--modules", "Linear", "--no-baseline", *PROFILE_ARGS]
     assert modules.main(argv + (["--tracy-python"] if python else [])) == 0
     assert options == [{"python": True} if python else {}]
 
@@ -675,7 +784,17 @@ def test_main_profiles_python_calls_with_tracy(monkeypatch, python):
 def test_main_profiles_selected_passes(monkeypatch):
     recording = RecordingProfiler()
     monkeypatch.setitem(_profiling.PROFILERS, "tracy", lambda: recording)
-    argv = ["--profile", "tracy", "--modules", "Linear", "--no-baseline", "--passes", "forward", *PROFILE_ARGS]
+    argv = [
+        "profile",
+        "--profiler",
+        "tracy",
+        "--modules",
+        "Linear",
+        "--no-baseline",
+        "--passes",
+        "forward",
+        *PROFILE_ARGS,
+    ]
     assert modules.main(argv) == 0
     assert recording.ranges() == ["Linear [2]", "Linear [2] / torch / forward", "Linear [2] / current / forward"]
 
@@ -691,7 +810,7 @@ def test_main_profiling_errors_status(monkeypatch, key, status, capsys):
 
     monkeypatch.setitem(_profiling.PROFILERS, "tracy", RecordingProfiler)
     monkeypatch.setattr(_main, "run_profile", run)
-    argv = ["--profile", "tracy", "--models", "H1*", "--no-baseline", *PROFILE_ARGS]
+    argv = ["profile", "--profiler", "tracy", "--models", "H1*", "--no-baseline", *PROFILE_ARGS]
     assert models.main(argv) == status
     assert f"{key}: RuntimeError: failure" in capsys.readouterr().err
 
@@ -700,20 +819,18 @@ def test_main_reports_profiling_session_errors(monkeypatch, capsys):
     # e.g. Omniverse Kit not installed: the error is reported without a traceback, and nothing is profiled
     monkeypatch.setitem(sys.modules, "omni.kit_app", None)
     monkeypatch.setattr(_main, "run_profile", None)
-    argv = ["--profile", "tracy", "--models", "H1*", "--no-baseline", *PROFILE_ARGS]
+    argv = ["profile", "--profiler", "tracy", "--models", "H1*", "--no-baseline", *PROFILE_ARGS]
     assert models.main(argv) == 1
     assert "Unable to start the tracy profiling session: Unable to import Omniverse Kit" in capsys.readouterr().err
 
 
-def test_main_reports_missing_nvtx_bindings(monkeypatch, capsys):
-    # e.g. PyTorch's CPU-only build: the error is reported without a traceback, and nothing is profiled
-    monkeypatch.delattr(torch._C, "_nvtx", raising=False)
+def test_main_reports_missing_nvtx(monkeypatch, capsys):
+    # the error is reported without a traceback, and nothing is profiled
+    monkeypatch.setitem(sys.modules, "nvtx", None)  # (``import nvtx`` raises ImportError)
     monkeypatch.setattr(_main, "run_profile", None)
-    argv = ["--profile", "nsys", "--modules", "Linear", "--no-baseline", *PROFILE_ARGS]
+    argv = ["profile", "--profiler", "nsys", "--modules", "Linear", "--no-baseline", *PROFILE_ARGS]
     assert modules.main(argv) == 1
-    assert (
-        "Unable to start the nsys profiling session: PyTorch is built without CUDA support" in capsys.readouterr().err
-    )
+    assert "Unable to start the nsys profiling session: Unable to import the `nvtx` package" in capsys.readouterr().err
 
 
 def test_annotate_torch_layers_hooks_do_not_replace_inputs_or_outputs():
@@ -731,3 +848,39 @@ def test_annotate_torch_layers_hooks_do_not_replace_inputs_or_outputs():
     input = torch.ones(2, 3)
     with _profiling.annotate_layers(model, ReturningProfiler()):
         assert model(input) is input
+
+
+def test_help_formatter():
+    parser = argparse.ArgumentParser(formatter_class=_cli.HelpFormatter)
+    parser.add_argument("--stated", default=None, help="stated (default: all)")
+    parser.add_argument("--unset", help="unset")
+    parser.add_argument("--number", type=int, default=3, help="number")
+    parser.add_argument("--template", default=4, help="template %(default)s%%")
+    parser.add_argument("--suppressed", default=argparse.SUPPRESS, help="suppressed")
+    parser.add_argument("--flag", action="store_true", help="flag")
+    parser.add_argument("--no-flag", action="store_false", help="no flag")
+    parser.add_argument("--const", action="store_const", const=1, default=2, help="const")
+    parser.add_argument("--count", action="count", default=0, help="count")
+    parser.add_argument("--values", nargs="*", default=[], help="values")
+    parser.add_argument("--no-help", default=5)
+    help_text = " ".join(parser.format_help().split())
+    # stated, None and flag defaults are not appended (nor those already in a template), the others are
+    assert "stated (default: all) --unset" in help_text and "unset (default: None)" not in help_text
+    assert "number (default: 3)" in help_text and "template 4% --suppressed" in help_text
+    assert "suppressed --flag flag --no-flag no flag --const const --count count --values" in help_text
+    assert "values (default: []) --no-help" in help_text
+    assert help_text.endswith("--no-help NO_HELP")
+
+
+@pytest.mark.parametrize("parse", [_cli.parse_modules_args, _cli.parse_models_args])
+@pytest.mark.parametrize("command", ["benchmark", "profile"])
+def test_help_does_not_repeat_defaults(capsys, parse, command):
+    specs = MODULE_SPECS if parse is _cli.parse_modules_args else MODEL_SPECS
+    with pytest.raises(SystemExit):
+        parse([command, "--help"], output_name="name", specs=specs)
+    help_text = " ".join(capsys.readouterr().out.split())
+    # the defaults stated by the help are not appended again, and the other defaults are appended
+    assert re.search(r"\(default: [^)]*\) \(default:", help_text) is None
+    assert "(default: None)" not in help_text and "(default: False)" not in help_text
+    assert "name patterns, e.g." in help_text and "(default: all)" in help_text
+    assert f"batch sizes (default: {list(_cli.BATCH_SIZES)})" in help_text

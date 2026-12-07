@@ -21,10 +21,10 @@ for the batch sizes (number of environments) most commonly used in Isaac Lab tas
 
 Usage (from the repository root)::
 
-    python -m perf.modules [--cuda-graph] [--modules Linear "Conv*"] [--format markdown html] ...
-    python -m perf.modules --profile nsys --modules Linear  # profile instead of benchmarking (under nsys profile)
+    python -m perf.modules benchmark [--cuda-graph] [--modules Linear "Conv*"] [--format markdown html] ...
+    python -m perf.modules profile --modules Linear  # profile instead of benchmarking (under nsys profile)
 
-Run with ``--help`` for all the options.
+Run with ``<command> --help`` (e.g. ``benchmark --help``) for all the options of a command.
 """
 
 from __future__ import annotations
@@ -42,7 +42,7 @@ from .specs.modules import SPECS
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Benchmark the modules and write the reports.
+    """Benchmark the modules and write the reports, or profile them (``profile`` command).
 
     :param argv: The command line arguments (without the program name), or None to use ``sys.argv``.
 

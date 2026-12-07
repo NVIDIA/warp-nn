@@ -24,9 +24,9 @@ output states are not fed back during timing.
 
 Usage from the repository root::
 
-    python -m perf.models --format markdown html json csv --output-dir benchmark-results
-    python perf/models.py --cuda-graph --models "*LSTM*"
-    python -m perf.models --profile tracy --models "H1*"  # profile instead of benchmarking
+    python -m perf.models benchmark --format markdown html json csv --output-dir benchmark-results
+    python perf/models.py benchmark --cuda-graph --models "*LSTM*"
+    python -m perf.models profile --profiler tracy --models "H1*"  # profile instead of benchmarking
 
 The benchmarked models (architectures and specifications) are defined in the :py:mod:`perf.specs.models` package.
 """
@@ -46,7 +46,8 @@ from .specs.models import SPECS
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Benchmark the models and write the reports; return a failure status if any model cannot be measured.
+    """Benchmark the models and write the reports, or profile them (``profile`` command); return a failure status if
+    any model cannot be measured.
 
     :param argv: The command line arguments (without the program name), or None to use ``sys.argv``.
 

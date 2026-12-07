@@ -13,16 +13,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Command line interfaces of the benchmark entry points (arguments and selection of the specifications).
+"""Command line interfaces of the entry points (arguments and selection of the specifications).
 
-The modules and models benchmarks share the implementations (PyTorch and baseline comparisons), execution, timing,
-statistics, output and profiling options, but each has its own description and selection options: ``--categories`` and
-``--modules`` for the modules, ``--models`` for the models.
+Each entry point has two commands: ``benchmark`` (time the implementations and write reports) and ``profile`` (run
+them under a profiler). Both commands share the selection, implementations (PyTorch and baseline comparisons) and
+execution options; the timing, statistics and output options are specific to ``benchmark``, and the profiling options
+to ``profile``, so that each command only accepts (and validates) the options that it uses. The modules and models
+entry points have their own description and selection options: ``--categories`` and ``--modules`` for the modules,
+``--models`` for the models.
 
-Both parsers have the same signature (:py:class:`ParseArgs`) and return the same attributes, so that the benchmark
-loop (``_main``) does not depend on the benchmark: ``patterns`` (name patterns), ``categories`` (None to select all of
-them), ``baseline_ref``, ``no_baseline`` and ``no_pytorch``, in addition to the shared options (e.g. ``profile``, the
-profiler name or None to benchmark, and ``passes``, the profiled passes).
+Both parsers have the same signature (:py:class:`ParseArgs`) and return the same attributes for a command, so that
+the loop (``_main``) does not depend on the entry point: ``command`` (:py:data:`BENCHMARK` or :py:data:`PROFILE`),
+``patterns`` (name patterns), ``categories`` (None to select all of them), ``baseline_ref``, ``no_baseline`` and
+``no_pytorch``, in addition to the execution options and the options of the command (e.g. ``profiler``, the profiler
+name, and ``passes``, the profiled passes).
 """
 
 from __future__ import annotations
@@ -32,7 +36,7 @@ from typing import Protocol
 import argparse
 import fnmatch
 import pathlib
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 import warp as wp
 
@@ -42,6 +46,8 @@ from ._report import FORMATS
 from ._specs import ModuleSpec
 
 
+BENCHMARK = "benchmark"  # commands of the entry points
+PROFILE = "profile"
 ROBUST_INSTANCE_SETS = 6  # instance sets of the robust mode (all of them must agree for a significant difference)
 # single environment, Isaac Lab's play, training and large training defaults, and PPO mini-batch (4096 envs x 16 / 2)
 BATCH_SIZES = (1, 50, 4096, 8192, 32768)
@@ -86,8 +92,24 @@ def select_specs(
     ]
 
 
+class HelpFormatter(argparse.ArgumentDefaultsHelpFormatter):
+    """Help formatter that appends the default value of each option that takes values, unless the help states it.
+
+    The help states the default (with ``(default: ...)``) when the default value alone would be unclear, e.g.
+    ``(default: all)`` for an option whose default value (None) selects all the items. The defaults of the
+    zero-argument actions (``nargs == 0``, e.g. ``store_true`` flags, which are off unless given) and the None defaults
+    without such a statement (unset options) are not shown.
+    """
+
+    def _get_help_string(self, action: argparse.Action) -> str | None:
+        stated = action.help is not None and "(default:" in action.help
+        if stated or action.nargs == 0 or action.default is None:
+            return action.help
+        return super()._get_help_string(action)
+
+
 class ParseArgs(Protocol):
-    """Command line parser of a benchmark entry point (e.g. :py:func:`parse_modules_args`)."""
+    """Command line parser of an entry point (e.g. :py:func:`parse_modules_args`)."""
 
     def __call__(
         self, argv: list[str] | None, *, output_name: str, specs: Sequence[ModuleSpec]
@@ -97,53 +119,87 @@ class ParseArgs(Protocol):
 def parse_modules_args(
     argv: list[str] | None = None, *, output_name: str, specs: Sequence[ModuleSpec]
 ) -> argparse.Namespace:
-    """Parse the command line arguments of the modules benchmark.
+    """Parse the command line arguments of the modules entry point (``benchmark`` or ``profile`` command).
 
     :param argv: The command line arguments (without the program name), or None to use ``sys.argv``.
-    :param output_name: The name of the benchmark entry point, also the default base name of the report files.
-    :param specs: The specifications of the benchmarked modules (whose categories can be selected).
+    :param output_name: The name of the entry point, also the default base name of the report files.
+    :param specs: The specifications of the modules (whose categories can be selected).
 
     :return: The parsed arguments.
     """
-    parser = _parser(
-        output_name,
-        "Benchmark the forward and backward passes of the Warp-NN modules (activations, layers and operators) "
-        "against their PyTorch counterparts and against a baseline Warp-NN implementation.",
+    categories = spec_categories(specs)
+    return _parse(
+        argv,
+        output_name=output_name,
+        description="the forward and backward passes of the Warp-NN modules (activations, layers and operators), "
+        "their PyTorch counterparts and a baseline Warp-NN implementation.",
+        add_selection=lambda parser: _add_selection(parser, items="modules", example="Conv*", categories=categories),
     )
-    _add_selection(parser, items="modules", example="Conv*", categories=spec_categories(specs))
-    _add_shared(parser, output_name)
-    return _validate(parser, parser.parse_args(argv))
 
 
 def parse_models_args(
     argv: list[str] | None = None, *, output_name: str, specs: Sequence[ModuleSpec]
 ) -> argparse.Namespace:
-    """Parse the command line arguments of the models benchmark.
+    """Parse the command line arguments of the models entry point (``benchmark`` or ``profile`` command).
 
     :param argv: The command line arguments (without the program name), or None to use ``sys.argv``.
-    :param output_name: The name of the benchmark entry point, also the default base name of the report files.
-    :param specs: The specifications of the benchmarked models (whose names are listed in the help).
+    :param output_name: The name of the entry point, also the default base name of the report files.
+    :param specs: The specifications of the models (whose names are listed in the help).
 
     :return: The parsed arguments.
     """
-    parser = _parser(
-        output_name,
-        "Benchmark the inference of custom models in Warp-NN against matching PyTorch models and against a "
-        "baseline Warp-NN implementation.",
+    return _parse(
+        argv,
+        output_name=output_name,
+        description="the inference of custom models in Warp-NN, matching PyTorch models and a baseline Warp-NN "
+        "implementation.",
+        add_selection=lambda parser: _add_selection(parser, items="models", example="Newton*"),
         epilog=f"models: {', '.join(spec.name for spec in specs)}",
     )
-    _add_selection(parser, items="models", example="Newton*")
-    _add_shared(parser, output_name)
-    return _validate(parser, parser.parse_args(argv))
 
 
-def _parser(output_name: str, description: str, *, epilog: str | None = None) -> argparse.ArgumentParser:
-    return argparse.ArgumentParser(
-        prog=f"python -m perf.{output_name}",
-        description=description,
-        epilog=epilog,
-        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+def _parse(
+    argv: list[str] | None,
+    *,
+    output_name: str,
+    description: str,
+    add_selection: Callable[[argparse.ArgumentParser], None],
+    epilog: str | None = None,
+) -> argparse.Namespace:
+    # the description completes "Benchmark or profile ", "Benchmark " or "Profile "
+    parser = argparse.ArgumentParser(
+        prog=f"python -m perf.{output_name}", description=f"Benchmark or profile {description}", epilog=epilog
     )
+    commands = parser.add_subparsers(dest="command", required=True, metavar=f"{{{BENCHMARK},{PROFILE}}}")
+    subparsers = {
+        BENCHMARK: commands.add_parser(
+            BENCHMARK,
+            help="time the implementations and report their speedups",
+            description=f"Benchmark {description} Time the implementations and report their speedups.",
+            epilog=epilog,
+            formatter_class=HelpFormatter,
+        ),
+        PROFILE: commands.add_parser(
+            PROFILE,
+            help="run the implementations under a profiler, in named ranges",
+            description=f"Profile {description} Run each pass of the implementations for a number of iterations in "
+            "named ranges (NVTX ranges for Nsight Systems, under `nsys profile`, or Tracy zones through Omniverse "
+            "Kit).",
+            epilog=epilog,
+            formatter_class=HelpFormatter,
+        ),
+    }
+    for subparser in subparsers.values():
+        add_selection(subparser)
+        _add_implementations(subparser)
+        _add_execution(subparser)
+    _add_benchmark(subparsers[BENCHMARK], output_name)
+    _add_profile(subparsers[PROFILE])
+    args = parser.parse_args(argv)
+    subparser = subparsers[args.command]
+    _validate_shared(subparser, args)
+    {BENCHMARK: _validate_benchmark, PROFILE: _validate_profile}[args.command](subparser, args)
+    return args
 
 
 def _add_selection(
@@ -156,22 +212,24 @@ def _add_selection(
     else:  # no category selection: all of them are selected
         parser.set_defaults(categories=None)
     group.add_argument(
-        f"--{items}", nargs="+", metavar="PATTERN", dest="patterns", help=f"{item} name patterns, e.g. '{example}'"
+        f"--{items}",
+        nargs="+",
+        metavar="PATTERN",
+        dest="patterns",
+        help=f"{item} name patterns, e.g. '{example}' (default: all)",
     )
     group.add_argument("--batch-sizes", nargs="+", type=int, default=list(BATCH_SIZES), help="batch sizes")
     group.add_argument("--list", action="store_true", help=f"list the selected {items} and exit")
 
 
-def _add_shared(parser: argparse.ArgumentParser, output_name: str) -> None:
+def _add_implementations(parser: argparse.ArgumentParser) -> None:
     group = parser.add_argument_group("implementations")
     group.add_argument("--baseline-ref", default="develop", help="git reference of the baseline implementation")
-    group.add_argument("--no-baseline", action="store_true", help="do not benchmark the baseline implementation")
-    group.add_argument(
-        "--no-pytorch",
-        action="store_true",
-        help="do not benchmark the PyTorch counterparts (e.g. only vs the baseline, or with --no-baseline and "
-        "--profile, profile the current implementation alone)",
-    )
+    group.add_argument("--no-baseline", action="store_true", help="exclude the baseline implementation")
+    group.add_argument("--no-pytorch", action="store_true", help="exclude the PyTorch counterparts")
+
+
+def _add_execution(parser: argparse.ArgumentParser) -> None:
     group = parser.add_argument_group("execution")
     group.add_argument("--device", default="cuda:0" if wp.is_cuda_available() else "cpu", help="device")
     group.add_argument("--cuda-graph", action="store_true", help="replay captured CUDA graphs (no host overhead)")
@@ -180,16 +238,19 @@ def _add_shared(parser: argparse.ArgumentParser, output_name: str) -> None:
         action="store_true",
         help="disable TF32 math in PyTorch (cuBLAS and cuDNN matmuls/convolutions)",
     )
+    group.add_argument("--device-warmup", type=float, default=2.0, help="device warmup time (s) before running")
+    group.add_argument("--seed", type=int, default=0, help="seed of the random number generators")
+
+
+def _add_benchmark(parser: argparse.ArgumentParser, output_name: str) -> None:
     group = parser.add_argument_group("timing and statistics")
     group.add_argument("--samples", type=int, default=30, help="timing samples (rounds) per implementation")
     group.add_argument("--min-samples", type=int, default=10, help="minimum samples when over the time budget")
     group.add_argument("--min-sample-time", type=float, default=20e-3, help="minimum duration (s) of a sample")
     group.add_argument("--max-time", type=float, default=5.0, help="time budget (s) of the rounds of a measurement")
     group.add_argument("--warmup-time", type=float, default=0.05, help="warmup time (s) per implementation")
-    group.add_argument("--device-warmup", type=float, default=2.0, help="device warmup time (s) before benchmarking")
     group.add_argument("--confidence", type=float, default=0.95, help="confidence level of the speedups")
     group.add_argument("--min-effect", type=float, default=0.02, help="minimum relative significant difference")
-    group.add_argument("--seed", type=int, default=0, help="seed of the random number generators")
     group.add_argument(
         "--instance-sets",
         type=int,
@@ -209,13 +270,11 @@ def _add_shared(parser: argparse.ArgumentParser, output_name: str) -> None:
         "--output-dir", type=pathlib.Path, help="directory of the report files (default: print them to stdout)"
     )
     group.add_argument("--output-name", default=output_name, help="base name of the report files")
-    group = parser.add_argument_group(
-        "profiling",
-        "Profile the selected implementations instead of benchmarking them: each pass is run for a number of "
-        "iterations in named ranges (NVTX ranges for Nsight Systems, under `nsys profile`, or Tracy zones through "
-        "Omniverse Kit). The timing, statistics and output options are ignored.",
-    )
-    group.add_argument("--profile", choices=list(PROFILERS), help="profiler (default: benchmark, without profiling)")
+
+
+def _add_profile(parser: argparse.ArgumentParser) -> None:
+    group = parser.add_argument_group("profiling")
+    group.add_argument("--profiler", choices=list(PROFILERS), default="nsys", help="profiler")
     group.add_argument(
         "--profile-iterations", type=int, default=10, help="profiled iterations of each pass of each implementation"
     )
@@ -223,7 +282,8 @@ def _add_shared(parser: argparse.ArgumentParser, output_name: str) -> None:
         "--passes",
         nargs="+",
         choices=PASSES,
-        default=argparse.SUPPRESS,
+        default=list(PASSES),
+        # stated in the help, rather than appended by the formatter as a Python list
         help=f"profiled passes (default: {' '.join(PASSES)})",
     )
     group.add_argument(
@@ -239,23 +299,20 @@ def _add_shared(parser: argparse.ArgumentParser, output_name: str) -> None:
     )
 
 
-def _validate(parser: argparse.ArgumentParser, args: argparse.Namespace) -> argparse.Namespace:
+def _validate_shared(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
     try:
         device = wp.get_device(args.device)
     except Exception as e:
         parser.error(f"invalid --device '{args.device}': {e}")
     if args.cuda_graph and not device.is_cuda:
         parser.error("--cuda-graph requires a CUDA device")
-    if args.profile_iterations < 1:
-        parser.error("--profile-iterations must be positive")
-    if args.tracy_python and args.profile != "tracy":
-        parser.error("--tracy-python requires --profile tracy")
-    if not hasattr(args, "passes"):
-        args.passes = list(PASSES)
-    elif args.profile is None:
-        parser.error("--passes requires --profile (the benchmarks time both passes)")
     if any(batch_size < 1 for batch_size in args.batch_sizes):
         parser.error("--batch-sizes must be positive")
+    if args.device_warmup < 0.0:
+        parser.error("--device-warmup must be non-negative")
+
+
+def _validate_benchmark(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
     if not 0.0 < args.confidence < 1.0:
         parser.error("--confidence must be in (0, 1)")
     if args.samples < 1 or not 1 <= args.min_samples <= args.samples:
@@ -264,17 +321,23 @@ def _validate(parser: argparse.ArgumentParser, args: argparse.Namespace) -> argp
         args.instance_sets = ROBUST_INSTANCE_SETS if args.robust else 2
     if args.instance_sets < 1:
         parser.error("--instance-sets must be positive")
-    # profiling does not compare the implementations: the current one can be profiled alone
-    if args.no_pytorch and args.no_baseline and args.profile is None:
-        parser.error("--no-pytorch requires the baseline (there would be nothing to compare against), unless profiling")
+    # unlike profiling, which can run the current implementation alone, benchmarks compare it against a reference
+    if args.no_pytorch and args.no_baseline:
+        parser.error("--no-pytorch requires the baseline (there would be nothing to compare against)")
     if args.robust and args.instance_sets < 2:
         parser.error("--robust requires at least 2 instance sets (to average out the randomized placements)")
     if args.min_sample_time <= 0.0 or args.max_time <= 0.0:
         parser.error("--min-sample-time and --max-time must be positive")
-    if args.warmup_time < 0.0 or args.device_warmup < 0.0 or args.min_effect < 0.0:
-        parser.error("--warmup-time, --device-warmup and --min-effect must be non-negative")
+    if args.warmup_time < 0.0 or args.min_effect < 0.0:
+        parser.error("--warmup-time and --min-effect must be non-negative")
     if args.output_dir is not None and args.output_dir.exists() and not args.output_dir.is_dir():
         parser.error(f"--output-dir '{args.output_dir}' is not a directory")
     if pathlib.Path(args.output_name).name != args.output_name:
         parser.error("--output-name must be a file name (without directories)")
-    return args
+
+
+def _validate_profile(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    if args.profile_iterations < 1:
+        parser.error("--profile-iterations must be positive")
+    if args.tracy_python and args.profiler != "tracy":
+        parser.error("--tracy-python requires --profiler tracy")
