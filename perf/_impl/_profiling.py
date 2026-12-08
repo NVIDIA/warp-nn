@@ -127,8 +127,8 @@ class NsysProfiler(Profiler):
 
     The NVTX ranges are emitted with the ``nvtx`` package (as Warp's ``wp.ScopedTimer(use_nvtx=True)``), and the
     capture ranges with Warp's CUDA profiler API (``wp.cuda_profiler_start``/``wp.cuda_profiler_stop``, on the
-    current CUDA device), or with PyTorch's for Warp versions before 1.17. The profiled device can be a CPU: the
-    capture ranges require CUDA (they are skipped, with a warning, when it is not available).
+    current CUDA device). The profiled device can be a CPU: the capture ranges require CUDA (they are skipped, with a
+    warning, when it is not available).
 
     :raises RuntimeError: When entering, if the ``nvtx`` package is not installed, or when emitting ranges without
         having entered the profiling session.
@@ -150,32 +150,23 @@ class NsysProfiler(Profiler):
                 "extra or `pip install nvtx`"
             ) from e
         self._push, self._pop = nvtx.push_range, nvtx.pop_range
-        no_capture = None  # reason why there are no capture ranges
-        if hasattr(wp, "cuda_profiler_start"):  # Warp >= 1.17
-            if wp.is_cuda_available():
-                device = wp.get_cuda_device()  # (the capture ranges are started and stopped in the same CUDA context)
-                self._start = functools.partial(wp.cuda_profiler_start, device)
-                self._stop = functools.partial(wp.cuda_profiler_stop, device)
-            else:
-                no_capture = "CUDA is not available"
-        elif torch.cuda.is_available():
-            self._start, self._stop = torch.cuda.profiler.start, torch.cuda.profiler.stop
-        elif wp.is_cuda_available():
-            no_capture = "PyTorch is built without CUDA support (needed for the capture ranges with Warp < 1.17)"
+        cuda_available = wp.is_cuda_available()
+        if cuda_available:
+            device = wp.get_cuda_device()  # (the capture ranges are started and stopped in the same CUDA context)
+            self._start = functools.partial(wp.cuda_profiler_start, device)
+            self._stop = functools.partial(wp.cuda_profiler_stop, device)
         else:
-            no_capture = "CUDA is not available"
-        if no_capture is not None:
             self._start = self._stop = _no_op
         # environment variable set by ``nsys profile`` in the profiled process
         if "NSYS_PROFILING_SESSION_ID" not in os.environ:
-            trace = "nvtx,osrt" if no_capture else "cuda,nvtx,osrt"
+            trace = "cuda,nvtx,osrt" if cuda_available else "nvtx,osrt"
             _warn(
                 "not running under Nsight Systems: the NVTX ranges are not recorded "
                 f"(run under e.g. `nsys profile --trace={trace}`)"
             )
-        if no_capture is not None:
+        if not cuda_available:
             _warn(
-                f"{no_capture}: there are no CUDA profiler API capture ranges "
+                "CUDA is not available: there are no CUDA profiler API capture ranges "
                 "(do not use `nsys profile --capture-range=cudaProfilerApi`)"
             )
         return self

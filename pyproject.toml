@@ -34,7 +34,7 @@ classifiers = [
   "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 dependencies = [
-  "warp-lang>=1.15.0",
+  "warp-lang>=1.19.0",
 ]
 
 [project.urls]

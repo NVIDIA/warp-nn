@@ -55,7 +55,7 @@ class ScopedCapture:
             self._active = False
 
     @property
-    def graph(self) -> wp._src.context.Graph | None:
+    def graph(self) -> wp.Graph | None:
         """Captured graph"""
         return self._graph
 

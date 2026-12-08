@@ -127,10 +127,9 @@ def test_profilers_are_registered_by_name():
     assert _profiling.PROFILERS == {"nsys": _profiling.NsysProfiler, "tracy": _profiling.TracyProfiler}
 
 
-def _fake_nsys(monkeypatch, *, cuda: bool, warp_profiler_api: bool = True, torch_cuda: bool | None = None) -> list:
-    # record the NVTX (``nvtx`` package) and CUDA profiler API (Warp's, or PyTorch's for Warp versions before 1.17)
-    # calls, independently of the installed packages and of the devices. PyTorch's CUDA availability defaults to
-    # Warp's (``cuda``): a CPU-only PyTorch build on a machine with CUDA has ``torch_cuda=False``
+def _fake_nsys(monkeypatch, *, cuda: bool) -> list:
+    # record the NVTX (``nvtx`` package) and CUDA profiler API (Warp's) calls, independently of the installed packages
+    # and of the devices
     calls = []
     fake_nvtx = types.ModuleType("nvtx")
     fake_nvtx.push_range = lambda name: calls.append(("push", name))
@@ -138,15 +137,8 @@ def _fake_nsys(monkeypatch, *, cuda: bool, warp_profiler_api: bool = True, torch
     monkeypatch.setitem(sys.modules, "nvtx", fake_nvtx)
     monkeypatch.setattr(wp, "is_cuda_available", lambda: cuda)
     monkeypatch.setattr(wp, "get_cuda_device", lambda: "cuda:0")
-    if warp_profiler_api:
-        monkeypatch.setattr(wp, "cuda_profiler_start", lambda device: calls.append(("start", device)), raising=False)
-        monkeypatch.setattr(wp, "cuda_profiler_stop", lambda device: calls.append(("stop", device)), raising=False)
-    else:
-        monkeypatch.delattr(wp, "cuda_profiler_start", raising=False)
-        monkeypatch.delattr(wp, "cuda_profiler_stop", raising=False)
-    monkeypatch.setattr(torch.cuda.profiler, "start", lambda: calls.append(("start", "torch")))
-    monkeypatch.setattr(torch.cuda.profiler, "stop", lambda: calls.append(("stop", "torch")))
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: cuda if torch_cuda is None else torch_cuda)
+    monkeypatch.setattr(wp, "cuda_profiler_start", lambda device: calls.append(("start", device)))
+    monkeypatch.setattr(wp, "cuda_profiler_stop", lambda device: calls.append(("stop", device)))
     return calls
 
 
@@ -159,44 +151,30 @@ def test_nsys_profiler(monkeypatch, capsys, session):
         monkeypatch.setenv("NSYS_PROFILING_SESSION_ID", session)
     with _profiling.NsysProfiler() as profiler, profiler.capture(), profiler.range("range"):
         pass
-    # the capture range is started and stopped with Warp's CUDA profiler API (not PyTorch's), on the CUDA device
+    # the capture range is started and stopped with Warp's CUDA profiler API, on the CUDA device
     assert calls == [("start", "cuda:0"), ("push", "range"), ("pop",), ("stop", "cuda:0")]
-    # warn that the ranges are not recorded outside of Nsight Systems
+    # warn that the ranges are not recorded outside of Nsight Systems (suggesting to trace CUDA too)
     err = capsys.readouterr().err
     assert ("not running under Nsight Systems" in err) is (session is None)
+    assert ("`nsys profile --trace=cuda,nvtx,osrt`" in err) is (session is None)
     assert "capture ranges" not in err
 
 
-@pytest.mark.parametrize("warp_profiler_api", [True, False])
-def test_nsys_profiler_without_cuda(monkeypatch, capsys, warp_profiler_api):
-    calls = _fake_nsys(monkeypatch, cuda=False, warp_profiler_api=warp_profiler_api)
-    monkeypatch.setenv("NSYS_PROFILING_SESSION_ID", "1234")
+@pytest.mark.parametrize("session", [None, "1234"])
+def test_nsys_profiler_without_cuda(monkeypatch, capsys, session):
+    calls = _fake_nsys(monkeypatch, cuda=False)
+    if session is None:
+        monkeypatch.delenv("NSYS_PROFILING_SESSION_ID", raising=False)
+    else:
+        monkeypatch.setenv("NSYS_PROFILING_SESSION_ID", session)
     with _profiling.NsysProfiler() as profiler, profiler.capture(), profiler.range("range"):
         pass
     # the NVTX ranges are emitted, but not the capture ranges (CUDA profiler API)
     assert calls == [("push", "range"), ("pop",)]
-    assert "CUDA is not available: there are no CUDA profiler API capture ranges" in capsys.readouterr().err
-
-
-def test_nsys_profiler_falls_back_to_torch_profiler_api(monkeypatch):
-    # Warp versions before 1.17 do not have the CUDA profiler API
-    calls = _fake_nsys(monkeypatch, cuda=True, warp_profiler_api=False)
-    monkeypatch.setenv("NSYS_PROFILING_SESSION_ID", "1234")
-    with _profiling.NsysProfiler() as profiler, profiler.capture(), profiler.range("range"):
-        pass
-    assert calls == [("start", "torch"), ("push", "range"), ("pop",), ("stop", "torch")]
-
-
-def test_nsys_profiler_fallback_with_cpu_only_torch(monkeypatch, capsys):
-    # with Warp versions before 1.17, the capture ranges require a CUDA build of PyTorch, even if CUDA is available
-    calls = _fake_nsys(monkeypatch, cuda=True, warp_profiler_api=False, torch_cuda=False)
-    monkeypatch.setenv("NSYS_PROFILING_SESSION_ID", "1234")
-    with _profiling.NsysProfiler() as profiler, profiler.capture(), profiler.range("range"):
-        pass
-    assert calls == [("push", "range"), ("pop",)]
     err = capsys.readouterr().err
-    assert "PyTorch is built without CUDA support" in err
-    assert "CUDA is not available" not in err
+    assert "CUDA is not available: there are no CUDA profiler API capture ranges" in err
+    # outside of Nsight Systems, the suggested command does not trace CUDA
+    assert ("`nsys profile --trace=nvtx,osrt`" in err) is (session is None)
 
 
 def test_nsys_profiler_requires_nvtx(monkeypatch):

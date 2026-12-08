@@ -44,8 +44,8 @@ _WARP_SIZE = 32
 def _is_recording() -> bool:
     # whether a wp.Tape is recording the launches (for differentiation). The recording tape is process-wide in Warp
     # (not per thread): a tape recording on a thread affects the launches of the other threads too. Warp has no public
-    # API for it: it is set on the (private) runtime by wp.Tape.__enter__/__exit__ (Warp >= 1.15), and the runtime is
-    # None before Warp is initialized
+    # API for it: it is set on the (private) runtime by wp.Tape.__enter__/__exit__, and the runtime is None before Warp
+    # is initialized
     return getattr(wp._src.context.runtime, "tape", None) is not None
 
 
@@ -300,8 +300,8 @@ class KernelConfig:
     """
 
     def __post_init__(self) -> None:
-        # a non-positive block dimension is the default one, as Warp resolves it from Warp 1.18: before, the tiled
-        # launches append it to the launch dimensions as it is (launching no thread for zero, raising below zero)
+        # a non-positive block dimension is the default one (as in Warp's launches). It is resolved here rather than
+        # left to Warp, since the adaptation sizes the block from it (see _adapt_tile)
         if self.block_dim <= 0:
             object.__setattr__(self, "block_dim", _BLOCK_DIM)
 

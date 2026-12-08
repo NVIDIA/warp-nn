@@ -48,7 +48,7 @@ def test_kernel_config_adaptive(capsys):
 
 
 def test_kernel_config_non_positive_block_dim(capsys):
-    # Warp 1.15-1.17 launch no thread of a tiled kernel for a zero block dimension, and raise for a negative one
+    # a non-positive block dimension is the default one, as in Warp's launches (and the adaptation needs a positive one)
     default = get_kernel_config()
     for block_dim in (0, -1):
         with kernel_config(block_dim=block_dim):

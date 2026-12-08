@@ -1,6 +1,9 @@
 # Changelog
 
 ## [Unreleased]
+### Changed
+- Update the minimum required Warp version to 1.19.0
+
 ### Fixed
 - Fix the tiled kernels launching no thread (zero) or raising (negative) for a non-positive configured `block_dim` with
   Warp versions before 1.18: a non-positive `block_dim` is now the default one (256)
