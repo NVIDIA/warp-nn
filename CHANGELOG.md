@@ -1,6 +1,18 @@
 # Changelog
 
 ## [Unreleased]
+### Added
+- Add the comparison (`Equal`, `Less`, `LessOrEqual`, `Greater`, `GreaterOrEqual`), logical (`LogicalAnd`,
+  `LogicalNot`, `LogicalOr`, `LogicalXor`), `IsNaN`, `IsInf`, `Where` and `Cast` operators, whose output
+  data type may differ from their inputs'
+- Add the `ReduceMean`, `ReduceSum`, `ReduceMax` and `ReduceMin` operators
+- Add `Reshape`, `Unsqueeze`, `Expand`, `Gather`, the comparison and logical operators, `IsNaN`, `IsInf`, `Where`,
+  `Cast` and the `ReduceMean`/`ReduceSum`/`ReduceMax`/`ReduceMin` reductions to the ONNX inference runtime
+- Evaluate shape computations on the host in the ONNX inference runtime: `Shape` nodes and the nodes computing values
+  from them (with the ONNX reference implementation, once per input shape), e.g. the runtime target shape of a
+  `Reshape` or `Expand`, or the indices of a `Gather` (`x[:, x.shape[1] - 1]`)
+- Fold the ONNX nodes whose inputs are all constants at load time, instead of rejecting them
+
 ### Changed
 - Update the minimum required Warp version to 1.19.0
 

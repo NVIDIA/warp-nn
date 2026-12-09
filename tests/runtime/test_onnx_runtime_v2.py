@@ -46,6 +46,24 @@ def _integers(shape, dtype=np.int32):
     return _RNG.integers(-100, 100, size=shape).astype(dtype)
 
 
+def _booleans(shape):
+    return _RNG.integers(0, 2, size=shape).astype(np.bool_)
+
+
+def _small_integers(shape):
+    # few distinct values, so that comparisons also hit equal elements
+    return _RNG.integers(-2, 3, size=shape).astype(np.int32)
+
+
+def _special(shape):
+    # values with NaN and infinities
+    values = _uniform(shape)
+    values.flat[::3] = np.nan
+    values.flat[1::5] = np.inf
+    values.flat[2::7] = -np.inf
+    return values
+
+
 def _make_model(nodes, inputs, outputs, constants=None, opset=_OPSET, output_shapes=None) -> onnx.ModelProto:
     """Create a model from nodes, with graph inputs/outputs given as {name: numpy dtype} and constant initializers.
 
@@ -103,6 +121,7 @@ class _Case:
     opset: int = _OPSET
     reference: Callable[..., np.ndarray] | None = None  # defaults to the ONNX reference implementation
     output_shapes: tuple[tuple[int, ...], ...] | None = None  # defaults to the reference output shapes
+    output_dtype: type | None = None  # defaults to the data type of the first input
 
     def expected(self) -> list[np.ndarray]:
         if self.reference is None:
@@ -112,7 +131,7 @@ class _Case:
     def model(self) -> onnx.ModelProto:
         node_inputs = (*self.inputs, *self.constants) if self.node_inputs is None else self.node_inputs
         node = helper.make_node(self.op_type, list(node_inputs), list(self.outputs), **self.attributes)
-        dtype = next(iter(self.inputs.values())).dtype
+        dtype = next(iter(self.inputs.values())).dtype if self.output_dtype is None else self.output_dtype
         outputs = {name: dtype for name in self.outputs if name}
         return _make_model([node], self.inputs, outputs, self.constants, self.opset, self.output_shapes)
 
@@ -247,6 +266,112 @@ _CASES = {
     "Squeeze": _Case("Squeeze", (), {"x": _uniform((2, 1, 3, 1))}, {"axes": np.array([1, -1], np.int64)}),
     "Squeeze_all": _Case("Squeeze", (), {"x": _uniform((1, 3, 1))}),
     "Squeeze_opset11": _Case("Squeeze", (), {"x": _uniform((1, 3, 1))}, attributes={"axes": [0]}, opset=11),
+    "Reshape": _Case("Reshape", (), {"x": _uniform((2, 3, 4))}, {"shape": np.array([4, -1], np.int64)}),
+    "Reshape_keep_dim": _Case("Reshape", (), {"x": _uniform((2, 3, 4))}, {"shape": np.array([0, -1], np.int64)}),
+    "Reshape_integers": _Case("Reshape", (), {"x": _integers((2, 6))}, {"shape": np.array([3, 2, 2], np.int64)}),
+    "Unsqueeze": _Case("Unsqueeze", (), {"x": _uniform((2, 3))}, {"axes": np.array([0, -1], np.int64)}),
+    "Unsqueeze_opset11": _Case("Unsqueeze", (), {"x": _uniform((2, 3))}, attributes={"axes": [1]}, opset=11),
+    "Expand": _Case("Expand", (), {"x": _uniform((3, 1))}, {"shape": np.array([2, 3, 4], np.int64)}),
+    "Expand_same_shape": _Case("Expand", (), {"x": _uniform((2, 3))}, {"shape": np.array([1, 3], np.int64)}),
+    "Gather_scalar_view": _Case(
+        "Gather", (), {"x": _uniform((4, 1, 3))}, {"index": np.array(-1, np.int64)}, attributes={"axis": 1}
+    ),
+    "Gather_scalar_copy": _Case(
+        "Gather", (), {"x": _uniform((2, 3, 4))}, {"index": np.array(-2, np.int64)}, attributes={"axis": 1}
+    ),
+    "Gather_indices": _Case("Gather", (), {"x": _uniform((5, 3))}, {"indices": np.array([4, 0, -1], np.int64)}),
+    "Gather_indices_2d_last_axis": _Case(
+        "Gather",
+        (),
+        {"x": _uniform((2, 3, 4))},
+        {"indices": np.array([[3, 0], [1, 1]], np.int64)},
+        attributes={"axis": -1},
+    ),
+    "Gather_integers": _Case("Gather", (), {"x": _integers((4, 3))}, {"indices": np.array([1, 3], np.int64)}),
+    "Equal": _Case(
+        "Equal",
+        (operators.Equal,),
+        {"a": _small_integers((2, 3, 4)), "b": _small_integers((3, 4))},
+        output_dtype=np.bool_,
+    ),
+    "Less": _Case("Less", (operators.Less,), {"x": _uniform((2, 3))}, {"y": _uniform((3,))}, output_dtype=np.bool_),
+    "LessOrEqual": _Case(
+        "LessOrEqual",
+        (operators.LessOrEqual,),
+        {"a": _small_integers((4, 5)), "b": _small_integers((4, 5))},
+        output_dtype=np.bool_,
+    ),
+    "Greater": _Case(
+        "Greater", (operators.Greater,), {"a": _uniform((2, 3, 4)), "b": _uniform((2, 3, 4))}, output_dtype=np.bool_
+    ),
+    "GreaterOrEqual": _Case(
+        "GreaterOrEqual",
+        (operators.GreaterOrEqual,),
+        {"a": _small_integers((3, 4)), "b": _small_integers((1, 4))},
+        output_dtype=np.bool_,
+    ),
+    "And": _Case("And", (operators.LogicalAnd,), {"a": _booleans((2, 3, 4)), "b": _booleans((2, 3, 4))}),
+    "Or": _Case("Or", (operators.LogicalOr,), {"a": _booleans((3, 4)), "b": _booleans((4,))}),
+    "Xor": _Case("Xor", (operators.LogicalXor,), {"a": _booleans((2, 5)), "b": _booleans((2, 5))}),
+    "Not": _Case("Not", (operators.LogicalNot,), {"x": _booleans((2, 3, 4, 2))}),
+    "IsNaN": _Case("IsNaN", (operators.IsNaN,), {"x": _special((3, 7))}, output_dtype=np.bool_),
+    "IsInf": _Case("IsInf", (operators.IsInf,), {"x": _special((3, 7))}, output_dtype=np.bool_),
+    "IsInf_positive": _Case(
+        "IsInf", (operators.IsInf,), {"x": _special((5, 6))}, attributes={"detect_negative": 0}, output_dtype=np.bool_
+    ),
+    "Where": _Case(
+        "Where",
+        (operators.Where,),
+        {"condition": _booleans((2, 3)), "x": _uniform((2, 3))},
+        {"y": _uniform((3,))},
+        output_dtype=np.float32,
+    ),
+    "Where_constant_values": _Case(
+        "Where",
+        (operators.Where,),
+        {"condition": _booleans((4, 3))},
+        {"x": np.array([1.0], np.float32), "y": _uniform((4, 3))},
+        output_dtype=np.float32,
+    ),
+    "Cast_to_int": _Case(
+        "Cast",
+        (operators.Cast,),
+        {"x": _uniform((2, 3, 4))},
+        attributes={"to": TensorProto.INT32},
+        output_dtype=np.int32,
+    ),
+    "Cast_to_bool": _Case(
+        "Cast",
+        (operators.Cast,),
+        {"x": _small_integers((3, 4))},
+        attributes={"to": TensorProto.BOOL},
+        output_dtype=np.bool_,
+    ),
+    "ReduceMean": _Case(
+        "ReduceMean", (operators.ReduceMean,), {"x": _uniform((2, 3, 4))}, {"axes": np.array([1], np.int64)}
+    ),
+    "ReduceMean_opset13": _Case(
+        "ReduceMean",
+        (operators.ReduceMean,),
+        {"x": _uniform((2, 3, 4))},
+        attributes={"axes": [-1], "keepdims": 0},
+        opset=13,
+    ),
+    "ReduceSum": _Case(
+        "ReduceSum",
+        (operators.ReduceSum,),
+        {"x": _uniform((2, 3, 4))},
+        {"axes": np.array([0, 2], np.int64)},
+        attributes={"keepdims": 0},
+    ),
+    "ReduceSum_noop": _Case(
+        "ReduceSum", (layers.Identity,), {"x": _uniform((2, 3))}, attributes={"noop_with_empty_axes": 1}
+    ),
+    "ReduceMax": _Case("ReduceMax", (operators.ReduceMax,), {"x": _integers((3, 4, 2))}),
+    "ReduceMin": _Case("ReduceMin", (operators.ReduceMin,), {"x": _uniform((3, 4))}, {"axes": np.array([1], np.int64)}),
+    "Gather_runtime_indices": _Case(
+        "Gather", (), {"x": _uniform((2, 5, 3)), "indices": np.array([4, -5, 2], np.int64)}, attributes={"axis": 1}
+    ),
     "Tan": _unary("Tan", operators.Tan, x=_uniform((2, 3, 4), -1.0, 1.0)),
     "Tanh": _unary("Tanh", operators.Tanh),
     "Transpose": _unary("Transpose", operators.Transpose, perm=[2, 0, 1]),
@@ -1043,6 +1168,170 @@ def test_constant_nodes(tmp_path, device):
     np.testing.assert_array_equal(outputs["bias"].numpy(), bias)
 
 
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_constant_folding(tmp_path, device):
+    # nodes whose inputs are all constants (e.g. a state-independent standard deviation) are folded, without modules
+    _skip_if_unavailable(device)
+    constants = {"log_std": _uniform((3,)), "low": np.array(-1.0, np.float32), "high": np.array(1.0, np.float32)}
+    nodes = [
+        helper.make_node("Clip", ["log_std", "low", "high"], ["clipped"]),
+        helper.make_node("Exp", ["clipped"], ["std"]),
+        helper.make_node("Mul", ["x", "std"], ["output"]),
+    ]
+    model = _make_model(nodes, {"x": _uniform((2, 3))}, {"output": np.float32}, constants)
+    runtime = _load(tmp_path, model, device)
+    assert _module_types(runtime) == [operators.Mul]
+
+    x = _uniform((2, 3))
+    output = runtime({"x": wp.array(x, device=device)})["output"]
+    np.testing.assert_allclose(output.numpy(), x * np.exp(np.clip(constants["log_std"], -1.0, 1.0)), rtol=1.0e-6)
+
+
+def _shape_computation_model() -> onnx.ModelProto:
+    """Model computing values from the shape of its input (batch, 4, 6), as exported for attention blocks: it scales
+    the input by 1 / sqrt of its last dimension (a scalar), reshapes it into (batch, 4, 3, 2) and adds a bias expanded
+    to that shape. It also returns the input shape."""
+    constants = {
+        "last": np.array(2, np.int64),
+        "starts": np.array([0], np.int64),
+        "ends": np.array([2], np.int64),
+        "split": np.array([3, 2], np.int64),
+        "bias": _uniform((2,)),
+    }
+    nodes = [
+        helper.make_node("Shape", ["x"], ["shape"]),
+        helper.make_node("Gather", ["shape", "last"], ["size"]),
+        helper.make_node("Cast", ["size"], ["size_float"], to=TensorProto.FLOAT),
+        helper.make_node("Sqrt", ["size_float"], ["scale"]),
+        helper.make_node("Div", ["x", "scale"], ["scaled"]),
+        helper.make_node("Slice", ["shape", "starts", "ends"], ["leading"]),
+        helper.make_node("Concat", ["leading", "split"], ["target"], axis=0),
+        helper.make_node("Reshape", ["scaled", "target"], ["reshaped"]),
+        helper.make_node("Expand", ["bias", "target"], ["expanded"]),
+        helper.make_node("Add", ["reshaped", "expanded"], ["output"]),
+    ]
+    graph = helper.make_graph(
+        nodes,
+        "shapes",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, ("batch", 4, 6))],
+        [
+            helper.make_tensor_value_info("output", TensorProto.FLOAT, ("batch", 4, 3, 2)),
+            helper.make_tensor_value_info("shape", TensorProto.INT64, (3,)),
+        ],
+        initializer=[numpy_helper.from_array(value, name) for name, value in constants.items()],
+    )
+    return helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_shape_computations(tmp_path, device):
+    # values computed from the input shapes are evaluated on the host (without modules) for each input shape
+    _skip_if_unavailable(device)
+    model = _shape_computation_model()
+    runtime = _load(tmp_path, model, device)
+    assert _module_types(runtime) == [operators.Div, operators.Add]
+
+    for batch in (1, 3):
+        x = _uniform((batch, 4, 6))
+        outputs = runtime({"x": wp.array(x, device=device)})
+        (expected, _) = ReferenceEvaluator(model).run(None, {"x": x})
+        np.testing.assert_allclose(outputs["output"].numpy(), expected, rtol=1.0e-5, atol=1.0e-6)
+        # a host value returned as a graph output is uploaded as a runtime array
+        assert isinstance(outputs["shape"], wp.array)
+        np.testing.assert_array_equal(outputs["shape"].numpy(), (batch, 4, 6))
+
+
+def test_shape_computations_cuda_graph_capture(tmp_path):
+    # once prepared, the host values and their device copies are cached, so nothing is uploaded during the capture
+    _skip_if_unavailable("cuda")
+    model = _shape_computation_model()
+    runtime = _load(tmp_path, model, "cuda")
+    x = wp.array(_uniform((3, 4, 6)), device="cuda")
+    runtime.prepare({"x": x})
+    with wp.ScopedCapture(device="cuda") as capture:
+        output = runtime({"x": x})["output"]
+
+    for _ in range(2):
+        value = _uniform((3, 4, 6))
+        x.assign(value)
+        wp.capture_launch(capture.graph)
+        (expected, _) = ReferenceEvaluator(model).run(None, {"x": value})
+        np.testing.assert_allclose(output.numpy(), expected, rtol=1.0e-5, atol=1.0e-6)
+
+
+def _shape_index_model(vector: bool) -> onnx.ModelProto:
+    """Model gathering the last step of its input (batch, steps, 3) along axis 1 at an index computed from its shape,
+    as exported for ``x[:, x.shape[1] - 1]``: a scalar index, or a 1-element index if vector."""
+    constants = {"one": np.array(1, np.int64), "axes": np.array([0], np.int64)}
+    nodes = [
+        helper.make_node("Shape", ["x"], ["shape"]),
+        helper.make_node("Gather", ["shape", "one"], ["steps"]),
+        helper.make_node("Sub", ["steps", "one"], ["last"]),
+    ]
+    if vector:
+        nodes.append(helper.make_node("Unsqueeze", ["last", "axes"], ["index"]))
+    nodes.append(helper.make_node("Gather", ["x", "index" if vector else "last"], ["output"], axis=1))
+    output_shape = ("batch", 1, 3) if vector else ("batch", 3)
+    graph = helper.make_graph(
+        nodes,
+        "shape_index",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, ("batch", "steps", 3))],
+        [helper.make_tensor_value_info("output", TensorProto.FLOAT, output_shape)],
+        initializer=[numpy_helper.from_array(value, name) for name, value in constants.items()],
+    )
+    return helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+
+
+@pytest.mark.parametrize("vector", [False, True], ids=["scalar", "vector"])
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_gather_shape_indices(tmp_path, device, vector):
+    # Gather indices computed from the input shapes are read on the host, for each input shape: a scalar index selects
+    # a view, a 1D index is gathered by the kernel
+    _skip_if_unavailable(device)
+    model = _shape_index_model(vector)
+    runtime = _load(tmp_path, model, device)
+    assert _module_types(runtime) == []
+    for shape in ((2, 4, 3), (3, 6, 3), (2, 4, 3)):
+        x = _uniform(shape)
+        output = runtime({"x": wp.array(x, device=device)})["output"]
+        (expected,) = ReferenceEvaluator(model).run(None, {"x": x})
+        np.testing.assert_array_equal(output.numpy(), expected)
+
+
+@pytest.mark.parametrize("vector", [False, True], ids=["scalar", "vector"])
+def test_gather_shape_indices_cuda_graph_capture(tmp_path, vector):
+    # once prepared, the host indices (and the device copy of a 1D index) are cached: nothing is uploaded in the capture
+    _skip_if_unavailable("cuda")
+    model = _shape_index_model(vector)
+    runtime = _load(tmp_path, model, "cuda")
+    x = wp.array(_uniform((3, 5, 3)), device="cuda")
+    runtime.prepare({"x": x})
+    with wp.ScopedCapture(device="cuda") as capture:
+        output = runtime({"x": x})["output"]
+
+    for _ in range(2):
+        value = _uniform((3, 5, 3))
+        x.assign(value)
+        wp.capture_launch(capture.graph)
+        (expected,) = ReferenceEvaluator(model).run(None, {"x": value})
+        np.testing.assert_array_equal(output.numpy(), expected)
+
+
+def test_rejects_scalar_shape_values_as_runtime_arrays(tmp_path):
+    # unlike element-wise operands and Gather indices, a scalar computed from shapes (here a graph output) cannot be
+    # read as a 1D array
+    constants = {"first": np.array(0, np.int64)}
+    nodes = [
+        helper.make_node("Shape", ["x"], ["shape"]),
+        helper.make_node("Gather", ["shape", "first"], ["rows"]),
+        helper.make_node("Relu", ["x"], ["output"]),
+    ]
+    model = _make_model(nodes, {"x": _uniform((2, 3))}, {"output": np.float32, "rows": np.int64}, constants)
+    runtime = _load(tmp_path, model, "cpu")
+    with pytest.raises(NotImplementedError, match="scalar value 'rows' computed from shapes"):
+        runtime({"x": wp.array(_uniform((2, 3)), device="cpu")})
+
+
 def test_cuda_graph_capture(tmp_path):
     _skip_if_unavailable("cuda")
     device = "cuda"
@@ -1298,6 +1587,18 @@ _UNSUPPORTED = {
         ),
         "training mode is not supported",
     ),
+    "dropout_training_constant_input": (
+        # all its inputs are constants, but it is not folded (random in training mode)
+        _Case(
+            "Dropout",
+            (),
+            {"x": _uniform((2, 3))},
+            {"c": _uniform((2, 3)), "ratio": np.array(0.3, np.float32), "training": np.array(True)},
+            node_inputs=("c", "ratio", "training"),
+            output_shapes=((2, 3),),
+        ),
+        "training mode is not supported",
+    ),
     "average_pool_dilations": (
         _Case("AveragePool", (), {"x": _uniform((1, 2, 8))}, attributes={"kernel_shape": [2], "dilations": [2]}),
         "dilations are not supported",
@@ -1313,8 +1614,9 @@ _UNSUPPORTED = {
         "attribute 'value_string' is not supported",
     ),
     "scalar_runtime_constant": (
+        # the (folded) output of the node is a scalar constant
         _Case("Identity", (), {"x": _uniform((2,))}, {"c": np.array(1.0, np.float32)}, node_inputs=("c",)),
-        "scalar constant 'c'",
+        "scalar constant 'output'",
     ),
     "slice_negative_steps": (
         _Case(
@@ -1334,10 +1636,6 @@ _UNSUPPORTED = {
             output_shapes=((2,),),
         ),
         "must be a constant",
-    ),
-    "constant_only_operands": (
-        _Case("Add", (), {"x": _uniform((2,))}, {"a": _uniform((2,)), "b": _uniform((2,))}, node_inputs=("a", "b")),
-        "only constant inputs",
     ),
 }
 

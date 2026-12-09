@@ -17,7 +17,9 @@
 
 The runtime parses an ONNX graph once and compiles each node into an operation executed by Warp-NN modules
 (activations, operators and layers). Constant node inputs (initializers and ``Constant`` nodes), such as weights,
-are loaded into the modules' parameters and buffers at compilation time.
+are loaded into the modules' parameters and buffers at compilation time, and nodes whose inputs are all constants
+are folded. Shape computations (``Shape`` nodes and the values computed from them, e.g. the target shape of a
+``Reshape``) are evaluated on the host, and their results are cached per input shape.
 
 Operations are shape-agnostic: symbolic ONNX dimensions are resolved from the actual input arrays, and each module
 allocates (and caches) its output arrays on the first call with a given input shape. Subsequent calls with the same
@@ -35,7 +37,7 @@ from dataclasses import dataclass, field, replace
 import numpy as np
 import warp as wp
 
-from warp_nn.runtime._onnx_compilers import COMPILERS, CompilationContext
+from warp_nn.runtime._onnx_compilers import COMPILERS, CompilationContext, compile_on_host
 from warp_nn.utils.device import parse_device
 
 
@@ -199,7 +201,9 @@ class OnnxRuntime:
 
         Each graph node is compiled into Warp-NN modules (e.g. ``Gemm`` into :py:class:`~warp_nn.nn.Linear`,
         ``LSTM`` into :py:class:`~warp_nn.nn.LSTM`), with its constant inputs (initializers and ``Constant``
-        nodes) loaded into the modules' parameters and buffers.
+        nodes) loaded into the modules' parameters and buffers. Nodes whose inputs are all constants are folded,
+        and shape computations (``Shape`` nodes and the values computed from them) are evaluated on the host with
+        the ONNX reference implementation.
 
         Symbolic ONNX dimensions are resolved from the actual input arrays. The first call with a given set of
         input shapes allocates the (cached) output arrays of the modules and loads their kernels; subsequent calls
@@ -288,13 +292,27 @@ class OnnxRuntime:
                 if node.op_type == "Constant":
                     constants[node.outputs[0]] = _decode_constant_node(node)
                     continue
+                if context.on_host(node):
+                    if (operation := compile_on_host(onnx_node, node, context)) is not None:
+                        operations.append(operation)
+                    continue
                 compiler = COMPILERS.get(node.op_type)
                 if compiler is None:
                     supported = ", ".join(sorted(COMPILERS))
                     raise NotImplementedError(
                         f"OnnxRuntime: unsupported op '{node.op_type}'. Supported ops: {supported}"
                     )
-                operations.append(compiler(node, context))
+                operation = compiler(node, context)
+                # upload the host values read by the operation
+                operations.extend(context.pending)
+                context.pending.clear()
+                operations.append(operation)
+            # graph outputs computed on the host are returned as device copies
+            self._output_tensors = {
+                spec.name: context.upload(spec.name) if spec.name in context.host_values else spec.name
+                for spec in self._outputs
+            }
+            operations.extend(context.pending)
         self._operations = tuple(operations)
 
         # upload the constants read at runtime (including the constant graph outputs)
@@ -536,4 +554,4 @@ class OnnxRuntime:
         tensors = {**self._constant_tensors, **inputs}
         for operation in self._operations:
             operation(tensors)
-        return {spec.name: tensors[spec.name] for spec in self._outputs}
+        return {name: tensors[tensor] for name, tensor in self._output_tensors.items()}

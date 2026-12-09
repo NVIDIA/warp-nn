@@ -1,0 +1,57 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+from typing import Any, Sequence
+
+import warp as wp
+
+from warp_nn.modules._impl.kernel_factory import FLOAT_DTYPES, INT_DTYPES
+from warp_nn.modules._impl.reduce import ReduceModule
+
+
+@wp.func
+def _finish(a: Any, n: int):
+    return a
+
+
+class ReduceMax(ReduceModule):
+    def __init__(self, axes: Sequence[int] | None = None, *, keepdims: bool = True) -> None:
+        r"""Maximum reduction (ReduceMax) operation.
+
+        This class computes the maximum of an array (floating-point or integer) over some of its dimensions:
+
+        .. math::
+
+            \text{ReduceMax}(x) = \max_{i} x_i
+
+        where :math:`i` runs over the reduced dimensions. NaN values propagate: the result is NaN if any reduced element
+        is NaN (as in PyTorch). The input array is processed as rows of the reduced elements (its reduced dimensions are
+        moved last first, copying non-contiguous views), reduced by tiles of whole rows, or with one thread block per
+        row for rows too long for a tile. The operation is not differentiable, so the output arrays never require
+        gradients.
+
+        :param axes: The reduced dimensions. Negative values count from the last dimension. If not given, all the
+            dimensions are reduced.
+        :param keepdims: Whether the reduced dimensions are kept with size 1.
+
+        :raises ValueError: If ``axes`` contains duplicated values.
+        """
+        super().__init__(
+            axes=axes,
+            keepdims=keepdims,
+            reduction="max",
+            finish=_finish,
+            dtypes=(*FLOAT_DTYPES, *INT_DTYPES),
+        )

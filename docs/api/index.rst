@@ -115,21 +115,37 @@ Operators
     BitwiseNot
     BitwiseOr
     BitwiseXor
+    Cast
     Ceil
     Clip
     Cos
     Cosh
     Div
+    Equal
     Erf
     Exp
     Floor
+    Greater
+    GreaterOrEqual
+    IsInf
+    IsNaN
+    Less
+    LessOrEqual
     Log
+    LogicalAnd
+    LogicalNot
+    LogicalOr
+    LogicalXor
     Max
     Min
     Mul
     Neg
     Pow
     Reciprocal
+    ReduceMax
+    ReduceMean
+    ReduceMin
+    ReduceSum
     Round
     Sign
     Sin
@@ -138,6 +154,7 @@ Operators
     Sub
     Tan
     Tanh
+    Where
 
 Optimizers
 ----------

@@ -41,6 +41,9 @@ class InputSpec:
     integer: bool = False
     """Whether the input is a 32-bit integer array (rather than a 32-bit floating point array)."""
 
+    boolean: bool = False
+    """Whether the input is a Boolean array (rather than a 32-bit floating point array)."""
+
     def sample(self, batch_size: int, rng: np.random.Generator) -> np.ndarray:
         """Sample the input values.
 
@@ -50,6 +53,8 @@ class InputSpec:
         :return: The sampled input array.
         """
         shape = (batch_size, *self.shape)
+        if self.boolean:
+            return rng.integers(0, 2, size=shape).astype(np.bool_)
         if self.integer:
             return rng.integers(-1000, 1000, size=shape, dtype=np.int32)
         return rng.uniform(self.low, self.high, size=shape).astype(np.float32)

@@ -17,7 +17,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any, Callable, Iterable
 
 import math
 from abc import ABC, abstractmethod
@@ -27,7 +27,7 @@ import numpy as np
 import warp as wp
 
 from warp_nn import nn
-from warp_nn.runtime._onnx_kernels import reverse_sequence, to_onnx_sequence
+from warp_nn.runtime._onnx_kernels import gather_axis, reverse_sequence, to_onnx_sequence
 from warp_nn.utils import cache
 from warp_nn.utils.ops import copy
 
@@ -37,6 +37,10 @@ if TYPE_CHECKING:
 
 
 _Operand = str | np.ndarray  # name of a runtime array in the tensor table, or constant value
+
+# operators that are never folded into constants (or evaluated on the host), since their outputs are random (Dropout:
+# in training mode, which its compiler rejects)
+_NONDETERMINISTIC = frozenset({"Bernoulli", "Dropout", "Multinomial", "RandomNormalLike", "RandomUniformLike"})
 _Compiler = Callable[["_Node", "CompilationContext"], "_Operation"]
 
 
@@ -53,11 +57,45 @@ class CompilationContext:
     constants: dict[str, np.ndarray]
     # constants read as runtime arrays (rather than being loaded into modules), which must be uploaded to the device
     runtime_constants: set[str] = field(default_factory=set)
+    # values computed on the host at runtime from the input shapes (see compile_on_host)
+    host_values: set[str] = field(default_factory=set)
+    # names of the device copies of host values, by host value and whether scalars are uploaded as 1-element arrays
+    uploads: dict[tuple[str, bool], str] = field(default_factory=dict)
+    # operations to run before the operation being compiled: the uploads of the host values it reads
+    pending: list[_Operation] = field(default_factory=list)
 
     @staticmethod
     def input_name(node: _Node, index: int) -> str:
         """Get the name of a node input, or an empty name if it is absent."""
         return node.inputs[index] if index < len(node.inputs) else ""
+
+    def on_host(self, node: _Node) -> bool:
+        """Whether a node is computed on the host: a ``Shape`` node (which only reads the shape of its input), or a
+        deterministic node whose inputs are all constants or host values."""
+        if node.op_type == "Shape":
+            return True
+        inputs = [name for name in node.inputs if name]
+        return (
+            bool(inputs)
+            and node.op_type not in _NONDETERMINISTIC
+            and all(name in self.constants or name in self.host_values for name in inputs)
+        )
+
+    def upload(self, name: str, *, vector: bool = False) -> str:
+        """Get the name of the device copy of a host value, scheduling its upload (once) before the operation being
+        compiled.
+
+        :param name: The name of the host value.
+        :param vector: Whether a scalar value is uploaded as a 1-element array, rather than rejected (for operands
+            broadcast with runtime arrays, which have at least one dimension).
+        """
+        key = (name, vector)
+        if key not in self.uploads:
+            self.uploads[key] = f"{name}\0{'vector' if vector else 'device'}"
+            self.pending.append(
+                _UploadOperation(source=name, output=self.uploads[key], vector=vector, device=self.device)
+            )
+        return self.uploads[key]
 
     def constant(self, node: _Node, index: int, *, required: bool = True) -> np.ndarray | None:
         """Get the value of a node input that must be constant, or None if it is absent and optional."""
@@ -81,14 +119,30 @@ class CompilationContext:
             return None
         if name in self.constants:
             self.runtime_constants.add(name)
+        elif name in self.host_values:
+            return self.upload(name)
         return name
 
-    def operand(self, node: _Node, index: int) -> _Operand:
-        """Get a required element-wise operand: its constant value if known, or its name otherwise."""
+    def operand(self, node: _Node, index: int, *, elementwise: bool = True) -> _Operand:
+        """Get a required operand: its constant value if known, or the name of its runtime array otherwise.
+
+        :param elementwise: Whether the operand is broadcast with runtime arrays, so that a scalar host value can be
+            read as a 1-element array.
+        """
         name = self.input_name(node, index)
         if not name:
             raise ValueError(f"OnnxRuntime {node.op_type}: input {index} is required")
+        if name in self.host_values:
+            return self.upload(name, vector=elementwise)
         return self.constants.get(name, name)
+
+    def value(self, node: _Node, index: int) -> _Operand:
+        """Get a required node input read on the host: its constant value, or the name of a host value (e.g. a shape
+        computed at runtime)."""
+        name = self.input_name(node, index)
+        if name in self.host_values:
+            return name
+        return self.constant(node, index)
 
 
 def _attributes(node: _Node, **defaults: Any) -> dict[str, Any]:
@@ -207,7 +261,9 @@ class _ReshapeOperation(_Operation):
 
     node: _Node
     input: str
-    output_shape: Callable[[tuple[int, ...]], tuple[int, ...]]  # maps the input shape to the output shape
+    # maps the input shape (followed by the values of the arguments) to the output shape
+    output_shape: Callable[..., tuple[int, ...]]
+    arguments: tuple[str, ...] = ()  # host values read at runtime (e.g. a target shape computed from the input shapes)
 
     @property
     def modules(self) -> tuple[nn.Module, ...]:
@@ -215,7 +271,81 @@ class _ReshapeOperation(_Operation):
 
     def __call__(self, tensors: dict[str, wp.array]) -> None:
         input = tensors[self.input]
-        tensors[self.node.outputs[0]] = input.reshape(self.output_shape(tuple(input.shape)))
+        shape = self.output_shape(tuple(input.shape), *(tensors[name] for name in self.arguments))
+        tensors[self.node.outputs[0]] = input.reshape(shape)
+
+
+@dataclass(eq=False, kw_only=True)
+class _ShapeOperation(_Operation):
+    """Read the shape of a runtime array (dimensions ``start`` to ``end``) into a host value."""
+
+    node: _Node
+    input: str
+    start: int
+    end: int | None
+
+    @property
+    def modules(self) -> tuple[nn.Module, ...]:
+        return ()
+
+    def __call__(self, tensors: dict[str, wp.array]) -> None:
+        tensors[self.node.outputs[0]] = np.array(tensors[self.input].shape[self.start : self.end], dtype=np.int64)
+
+
+@dataclass(eq=False, kw_only=True)
+class _HostOperation(_Operation):
+    """Evaluate a node on the host with the ONNX reference implementation, from constants and host values.
+
+    Host values only change with the input shapes, so the outputs are memoized per input values.
+    """
+
+    node: _Node
+    evaluator: Any  # onnx.reference.ReferenceEvaluator of the node
+    constants: dict[str, np.ndarray]  # constant inputs
+    memo: dict[tuple, list[np.ndarray]] = field(default_factory=dict)
+
+    @property
+    def modules(self) -> tuple[nn.Module, ...]:
+        return ()
+
+    def __call__(self, tensors: dict[str, wp.array]) -> None:
+        values = {name: tensors[name] for name in self.node.inputs if name and name not in self.constants}
+        key = tuple((value.dtype.str, value.shape, value.tobytes()) for value in values.values())
+        outputs = self.memo.get(key)
+        if outputs is None:
+            outputs = self.memo[key] = [
+                np.asarray(output) for output in self.evaluator.run(None, self.constants | values)
+            ]
+        for name, output in zip((name for name in self.node.outputs if name), outputs):
+            tensors[name] = output
+
+
+@dataclass(eq=False, kw_only=True)
+class _UploadOperation(_CachedOperation):
+    """Copy a host value to the device, into a cached array per value (so that the upload only happens when the
+    input shapes change, e.g. not during CUDA graph capture after the runtime is prepared)."""
+
+    source: str
+    output: str
+    vector: bool  # whether a scalar is uploaded as a 1-element array, rather than rejected
+    device: wp.Device
+
+    @property
+    def modules(self) -> tuple[nn.Module, ...]:
+        return ()
+
+    def __call__(self, tensors: dict[str, wp.array]) -> None:
+        value = tensors[self.source]
+        if value.ndim == 0:
+            if not self.vector:
+                raise NotImplementedError(
+                    f"OnnxRuntime: scalar value '{self.source}' computed from shapes cannot be used as a runtime array"
+                )
+            value = value.reshape(1)
+        tensors[self.output] = self.cache.get(
+            (value.dtype.str, value.shape, value.tobytes()),
+            lambda: wp.array(np.ascontiguousarray(value), dtype=wp.dtype_from_numpy(value.dtype), device=self.device),
+        )
 
 
 @dataclass(eq=False, kw_only=True)
@@ -270,6 +400,121 @@ class _SliceOperation(_CachedOperation):
 
 
 @dataclass(eq=False, kw_only=True)
+class _ExpandOperation(_CachedOperation):
+    """Broadcast a runtime array to a shape (NumPy-style) into a cached array.
+
+    The input is returned as it is if broadcasting leaves its shape unchanged.
+    """
+
+    node: _Node
+    input: str
+    shape: tuple[int, ...] | str  # target shape, or name of the host value holding it
+    requires_grad: bool
+
+    @property
+    def modules(self) -> tuple[nn.Module, ...]:
+        return ()
+
+    def __call__(self, tensors: dict[str, wp.array]) -> None:
+        input = tensors[self.input]
+        target = self.shape if isinstance(self.shape, tuple) else tuple(int(i) for i in tensors[self.shape])
+        try:
+            shape = tuple(np.broadcast_shapes(tuple(input.shape), target))
+        except ValueError as exc:
+            raise ValueError(
+                f"OnnxRuntime Expand: input shape {tuple(input.shape)} is not broadcastable to {target}"
+            ) from exc
+        if shape == tuple(input.shape):
+            tensors[self.node.outputs[0]] = input
+            return
+        # the copy from the broadcast view would not accumulate the gradients over the broadcast dimensions
+        if self.requires_grad:
+            raise NotImplementedError("OnnxRuntime Expand: broadcasting is not supported with gradients")
+        output = self.cache.get((shape, input.dtype), lambda: wp.empty(shape, dtype=input.dtype, device=input.device))
+        wp.copy(output, _broadcast_view(input, shape))
+        tensors[self.node.outputs[0]] = output
+
+
+@dataclass(eq=False, kw_only=True)
+class _GatherOperation(_CachedOperation):
+    """Gather the entries of a runtime array along an axis at constant, host or runtime indices.
+
+    Host indices (computed from the input shapes, e.g. ``x[:, x.shape[1] - 1]``) are read on the host, as constant
+    indices. A scalar constant or host index selects a view (copied into a cached array only if it is not contiguous).
+    Other indices are gathered by a kernel into a cached array (constant and host indices are uploaded once per
+    value); negative indices count from the end of the axis (runtime indices are not range-checked).
+    """
+
+    node: _Node
+    input: str
+    indices: _Operand  # constant indices, or name of the host value or runtime array holding them
+    axis: int
+    requires_grad: bool
+    host: bool = False  # whether the indices are a host value
+
+    @property
+    def modules(self) -> tuple[nn.Module, ...]:
+        return ()
+
+    def _buffer(self, key: tuple, shape: tuple[int, ...], like: wp.array) -> wp.array:
+        return self.cache.get(
+            key, lambda: wp.empty(shape, dtype=like.dtype, device=like.device, requires_grad=self.requires_grad)
+        )
+
+    def __call__(self, tensors: dict[str, wp.array]) -> None:
+        input = tensors[self.input]
+        shape = tuple(input.shape)
+        if not -len(shape) <= self.axis < len(shape):
+            raise ValueError(f"OnnxRuntime Gather: axis {self.axis} is out of range for input shape {shape}")
+        axis = self.axis % len(shape)
+        values = tensors[self.indices] if self.host else self.indices
+        constant = isinstance(values, np.ndarray)
+        if self.host and not np.issubdtype(values.dtype, np.integer):
+            raise ValueError(f"OnnxRuntime Gather: indices must be integers, got {values.dtype}")
+        if constant and np.any((values < -shape[axis]) | (values >= shape[axis])):
+            raise ValueError(
+                f"OnnxRuntime Gather: indices {values.tolist()} are out of range for axis {axis} of shape {shape}"
+            )
+        if constant and values.ndim == 0:
+            output_shape = shape[:axis] + shape[axis + 1 :]
+            if not output_shape:
+                raise NotImplementedError(f"OnnxRuntime Gather: scalar (0D) outputs are not supported, got {shape}")
+            index = int(values) % shape[axis]
+            key = [slice(None)] * len(shape)
+            key[axis] = slice(index, index + 1)
+            output = input[tuple(key)]
+            if not output.is_contiguous:
+                output = copy(output, self._buffer(("view", tuple(output.shape)), tuple(output.shape), input))
+            tensors[self.node.outputs[0]] = output.reshape(output_shape)
+            return
+        if constant:
+            # host indices are uploaded once per value (so that a prepared runtime remains capturable)
+            key = ("indices", values.dtype.str, values.shape, values.tobytes()) if self.host else ("indices",)
+            indices = self.cache.get(key, lambda: wp.array(np.ravel(values).astype(np.int64), device=input.device))
+            index_shape = tuple(values.shape)
+        else:
+            runtime_indices = tensors[self.indices]
+            index_shape = tuple(runtime_indices.shape)
+            indices = runtime_indices.reshape((math.prod(index_shape),))
+        if not input.is_contiguous:
+            input = copy(input, self._buffer(("input", shape), shape, input))
+        outer, inner = math.prod(shape[:axis]), math.prod(shape[axis + 1 :])
+        count = math.prod(index_shape)
+        output = self._buffer(("output", shape, index_shape), (outer, count, inner), input)
+        wp.launch(
+            gather_axis,
+            dim=(outer, count, inner),
+            inputs=[input.reshape((outer, shape[axis], inner)), indices],
+            outputs=[output],
+            device=input.device,
+        )
+        output_shape = shape[:axis] + index_shape + shape[axis + 1 :]
+        if not output_shape:
+            raise NotImplementedError(f"OnnxRuntime Gather: scalar (0D) outputs are not supported, got {shape}")
+        tensors[self.node.outputs[0]] = output.reshape(output_shape)
+
+
+@dataclass(eq=False, kw_only=True)
 class _ElementwiseOperation(_CachedOperation):
     """Call element-wise modules with multidirectional (NumPy-style) broadcasting of their operands.
 
@@ -286,6 +531,8 @@ class _ElementwiseOperation(_CachedOperation):
     node: _Node
     chain: tuple[nn.Module, ...]
     operands: tuple[_Operand, ...]
+    # operands with a fixed data type (e.g. the Boolean condition of Where), by index; the others share one
+    fixed_dtypes: dict[int, type] = field(default_factory=dict)
 
     @property
     def modules(self) -> tuple[nn.Module, ...]:
@@ -300,7 +547,17 @@ class _ElementwiseOperation(_CachedOperation):
                 tensors[self.node.outputs[0]] = self.chain[0](input)
                 return
         values = tuple(tensors[operand] if isinstance(operand, str) else operand for operand in self.operands)
-        dtypes = {value.dtype for value in values if isinstance(value, wp.array)}
+        for index, fixed in self.fixed_dtypes.items():
+            if isinstance(values[index], wp.array) and values[index].dtype != fixed:
+                raise NotImplementedError(
+                    f"OnnxRuntime {self.node.op_type}: operand {index} must be {fixed.__name__}, "
+                    f"got {values[index].dtype.__name__}"
+                )
+        shared = [value for index, value in enumerate(values) if index not in self.fixed_dtypes]
+        dtypes = {value.dtype for value in shared if isinstance(value, wp.array)}
+        if not dtypes:
+            # only the fixed operands are runtime arrays: the others take the data type of their constants
+            dtypes = {wp.dtype_from_numpy(np.result_type(*shared))}
         if len(dtypes) > 1:
             names = ", ".join(sorted(dtype.__name__ for dtype in dtypes))
             raise NotImplementedError(
@@ -312,11 +569,14 @@ class _ElementwiseOperation(_CachedOperation):
             shape = tuple(np.broadcast_shapes(*shapes))
         except ValueError as exc:
             raise ValueError(f"OnnxRuntime {self.node.op_type}: operand shapes {shapes} are not broadcastable") from exc
-        arrays = tuple(self._broadcast(index, value, shape, dtype) for index, value in enumerate(values))
+        arrays = tuple(
+            self._broadcast(index, value, shape, self.fixed_dtypes.get(index, dtype))
+            for index, value in enumerate(values)
+        )
         if len(shape) > 3:
             arrays = tuple(array.reshape((math.prod(shape),)) for array in arrays)
-        if len(arrays) == 1:
-            output = self.chain[0](arrays[0])
+        if len(arrays) == 1 or len(self.chain) == 1:
+            output = self.chain[0](*arrays)
         else:
             output = arrays[0]
             for module, array in zip(self.chain, arrays[1:]):
@@ -464,8 +724,6 @@ def _elementwise_operation(
     node inputs."""
     _check_outputs(node, 1)
     operands = tuple(context.operand(node, index) for index in range(arity))
-    if all(isinstance(operand, np.ndarray) for operand in operands):
-        raise NotImplementedError(f"OnnxRuntime {node.op_type}: operators with only constant inputs are not supported")
     return _ElementwiseOperation(node=node, chain=chain, operands=operands)
 
 
@@ -563,6 +821,31 @@ def _compile_batch_norm(node: _Node, context: CompilationContext) -> _Operation:
     )
     _load_state(module, weight=scale, bias=bias, running_mean=mean, running_var=var)
     return _ModuleOperation(node=node, module=module.eval(), inputs=(context.tensor(node, 0),))
+
+
+# ONNX TensorProto data types supported by Cast
+_ONNX_DTYPES = {
+    1: wp.float32,
+    2: wp.uint8,
+    3: wp.int8,
+    4: wp.uint16,
+    5: wp.int16,
+    6: wp.int32,
+    7: wp.int64,
+    9: wp.bool,
+    10: wp.float16,
+    11: wp.float64,
+    12: wp.uint32,
+    13: wp.uint64,
+}
+
+
+def _compile_cast(node: _Node, context: CompilationContext) -> _Operation:
+    """Compile an ONNX ``Cast`` node into a :class:`Cast` module."""
+    attributes = _attributes(node, to=None, saturate=1)
+    if attributes["to"] not in _ONNX_DTYPES:
+        raise NotImplementedError(f"OnnxRuntime Cast: unsupported target data type {attributes['to']}")
+    return _elementwise_operation(node, context, (nn.Cast(_ONNX_DTYPES[attributes["to"]]),), 1)
 
 
 def _compile_clip(node: _Node, context: CompilationContext) -> _Operation:
@@ -673,6 +956,15 @@ def _compile_dropout(node: _Node, context: CompilationContext) -> _Operation:
     )
 
 
+def _compile_expand(node: _Node, context: CompilationContext) -> _Operation:
+    """Compile an ONNX ``Expand`` node, whose target shape is a constant or a host value, into a broadcast copy."""
+    _attributes(node)
+    shape = context.value(node, 1)
+    if isinstance(shape, np.ndarray):
+        shape = tuple(int(i) for i in np.ravel(shape))
+    return _ExpandOperation(node=node, input=context.tensor(node, 0), shape=shape, requires_grad=context.requires_grad)
+
+
 def _compile_flatten(node: _Node, context: CompilationContext) -> _Operation:
     """Compile an ONNX ``Flatten`` node, which flattens the input into 2D, into a :class:`Flatten` module."""
     axis = _attributes(node, axis=1)["axis"]
@@ -737,6 +1029,28 @@ def _compile_linear(node: _Node, context: CompilationContext) -> _Operation:
         return module(input.reshape((rows, in_features))).reshape(shape[:-1] + (out_features,))
 
     return _ModuleOperation(node=node, module=module, inputs=(context.tensor(node, 0),), forward=forward)
+
+
+def _compile_gather(node: _Node, context: CompilationContext) -> _Operation:
+    """Compile an ONNX ``Gather`` node, whose indices are a constant, a host value (read on the host, e.g. an index
+    computed from the input shapes) or a runtime array.
+
+    A scalar constant or host index selects a view; other indices are gathered by a kernel.
+    """
+    axis = _attributes(node, axis=0)["axis"]
+    _check_outputs(node, 1)
+    host = context.input_name(node, 1) in context.host_values
+    indices = context.input_name(node, 1) if host else context.operand(node, 1, elementwise=False)
+    if isinstance(indices, np.ndarray) and not np.issubdtype(indices.dtype, np.integer):
+        raise ValueError(f"OnnxRuntime Gather: indices must be integers, got {indices.dtype}")
+    return _GatherOperation(
+        node=node,
+        input=context.tensor(node, 0),
+        indices=indices,
+        axis=int(axis),
+        requires_grad=context.requires_grad,
+        host=host,
+    )
 
 
 def _compile_global_pool(node: _Node, context: CompilationContext) -> _Operation:
@@ -917,6 +1231,85 @@ def _compile_trailing_norm(node: _Node, context: CompilationContext) -> _Operati
     return _ModuleOperation(node=node, module=module, inputs=(context.tensor(node, 0),), forward=forward)
 
 
+_REDUCTIONS = {
+    "ReduceMax": nn.ReduceMax,
+    "ReduceMean": nn.ReduceMean,
+    "ReduceMin": nn.ReduceMin,
+    "ReduceSum": nn.ReduceSum,
+}
+
+
+def _compile_reduce(node: _Node, context: CompilationContext) -> _Operation:
+    """Compile an ONNX ``ReduceMax``/``ReduceMean``/``ReduceMin``/``ReduceSum`` node, whose axes are an attribute
+    (before opset 18, or 13 for ``ReduceSum``) or a constant input, into a reduction module.
+
+    No axes reduce all the dimensions, unless ``noop_with_empty_axes`` is set (then the input is returned as is).
+    """
+    if context.opset >= (13 if node.op_type == "ReduceSum" else 18):
+        attributes = _attributes(node, keepdims=1, noop_with_empty_axes=0)
+        axes = context.constant(node, 1, required=False)
+    else:
+        attributes = _attributes(node, axes=None, keepdims=1) | {"noop_with_empty_axes": 0}
+        axes = attributes["axes"]
+    axes = None if axes is None or np.size(axes) == 0 else tuple(int(axis) for axis in np.ravel(axes))
+    if axes is None and attributes["noop_with_empty_axes"]:
+        return _ModuleOperation(
+            node=node, module=nn.Identity(requires_grad=context.requires_grad), inputs=(context.tensor(node, 0),)
+        )
+    module = _REDUCTIONS[node.op_type](axes, keepdims=bool(attributes["keepdims"]))
+    return _ModuleOperation(node=node, module=module, inputs=(context.tensor(node, 0),))
+
+
+def _compile_reshape(node: _Node, context: CompilationContext) -> _Operation:
+    """Compile an ONNX ``Reshape`` node, whose target shape is an attribute (opset < 5), a constant input or a host
+    value (checked at runtime), into a view.
+
+    A 0 in the target shape keeps the input dimension at the same index (unless ``allowzero`` is set), and a -1 is
+    inferred from the input size.
+    """
+    if context.opset < 5:
+        target = _attributes(node, shape=None)["shape"]
+        allowzero = 0
+    else:
+        allowzero = _attributes(node, allowzero=0)["allowzero"]
+        target = context.value(node, 1)
+
+    def check(value: Any) -> tuple[int, ...]:
+        target = tuple(int(i) for i in np.ravel(value))
+        if target.count(-1) > 1:
+            raise ValueError(f"OnnxRuntime Reshape: at most one dimension can be -1, got {target}")
+        if allowzero and 0 in target:
+            raise NotImplementedError(f"OnnxRuntime Reshape: empty outputs are not supported, got {target}")
+        if not target:
+            raise NotImplementedError("OnnxRuntime Reshape: scalar (0D) outputs are not supported")
+        return target
+
+    def output_shape(shape: tuple[int, ...], target: tuple[int, ...]) -> tuple[int, ...]:
+        if not allowzero and any(size == 0 and i >= len(shape) for i, size in enumerate(target)):
+            raise ValueError(f"OnnxRuntime Reshape: target shape {target} copies a missing dimension of {shape}")
+        dims = [shape[i] if size == 0 and not allowzero else size for i, size in enumerate(target)]
+        size = math.prod(shape)
+        if -1 in dims:
+            known = math.prod(dim for dim in dims if dim != -1)
+            if known == 0 or size % known:
+                raise ValueError(f"OnnxRuntime Reshape: cannot reshape input shape {shape} into {target}")
+            dims[dims.index(-1)] = size // known
+        if math.prod(dims) != size:
+            raise ValueError(f"OnnxRuntime Reshape: cannot reshape input shape {shape} into {target}")
+        return tuple(dims)
+
+    input = context.tensor(node, 0)
+    if isinstance(target, str):
+        return _ReshapeOperation(
+            node=node,
+            input=input,
+            output_shape=lambda shape, value: output_shape(shape, check(value)),
+            arguments=(target,),
+        )
+    target = check(target)
+    return _ReshapeOperation(node=node, input=input, output_shape=lambda shape: output_shape(shape, target))
+
+
 def _compile_slice(node: _Node, context: CompilationContext) -> _Operation:
     """Compile an ONNX ``Slice`` node, whose bounds are attributes (opset < 10) or constant inputs, into a view.
 
@@ -1014,11 +1407,86 @@ def _compile_transpose(node: _Node, context: CompilationContext) -> _Operation:
     return _ModuleOperation(node=node, module=module, inputs=(context.tensor(node, 0),))
 
 
+def _compile_unsqueeze(node: _Node, context: CompilationContext) -> _Operation:
+    """Compile an ONNX ``Unsqueeze`` node, whose axes are an attribute (opset < 13) or a constant input, into a view.
+
+    The axes index the output dimensions; each inserts a dimension of size 1.
+    """
+    if context.opset < 13:
+        axes = _attributes(node, axes=None)["axes"]
+        if axes is None:
+            raise ValueError("OnnxRuntime Unsqueeze: the 'axes' attribute is required")
+    else:
+        _attributes(node)
+        axes = context.constant(node, 1)
+    axes = tuple(int(axis) for axis in np.ravel(axes))
+
+    def output_shape(shape: tuple[int, ...]) -> tuple[int, ...]:
+        rank = len(shape) + len(axes)
+        if any(not -rank <= axis < rank for axis in axes):
+            raise ValueError(f"OnnxRuntime Unsqueeze: axes {axes} are out of range for output rank {rank}")
+        inserted = {axis % rank for axis in axes}
+        if len(inserted) != len(axes):
+            raise ValueError(f"OnnxRuntime Unsqueeze: axes {axes} contain duplicates")
+        dims = iter(shape)
+        return tuple(1 if i in inserted else next(dims) for i in range(rank))
+
+    return _ReshapeOperation(node=node, input=context.tensor(node, 0), output_shape=output_shape)
+
+
+def _compile_where(node: _Node, context: CompilationContext) -> _Operation:
+    """Compile an ONNX ``Where`` node into a :class:`Where` module, broadcasting its operands."""
+    _attributes(node)
+    _check_outputs(node, 1)
+    operands = tuple(context.operand(node, index) for index in range(3))
+    return _ElementwiseOperation(node=node, chain=(nn.Where(),), operands=operands, fixed_dtypes={0: wp.bool})
+
+
+def _reference_evaluator(onnx_node: Any, opset: int) -> Any:
+    """Create an ONNX reference implementation evaluating a single node at the model's opset."""
+    from onnx import TypeProto, helper
+    from onnx.reference import ReferenceEvaluator
+
+    def value_infos(names: Iterable[str]) -> list[Any]:
+        return [helper.make_value_info(name, TypeProto()) for name in dict.fromkeys(names) if name]
+
+    graph = helper.make_graph(
+        [onnx_node], onnx_node.op_type, value_infos(onnx_node.input), value_infos(onnx_node.output)
+    )
+    return ReferenceEvaluator(helper.make_model(graph, opset_imports=[helper.make_opsetid("", opset)]))
+
+
+def compile_on_host(onnx_node: Any, node: _Node, context: CompilationContext) -> _Operation | None:
+    """Compile a node computed on the host (see :py:meth:`CompilationContext.on_host`).
+
+    A node whose inputs are all constants is folded into constants. A ``Shape`` node reads the shape of a runtime
+    array into a host value, and the other nodes (e.g. the computation of a target shape for ``Reshape``) are
+    evaluated at runtime with the ONNX reference implementation. Host values only depend on the input shapes (no
+    device data is read on the host), and device operations read them through device copies uploaded once per value.
+
+    :return: The host operation, or None if the node was folded into constants.
+    """
+    inputs = [name for name in node.inputs if name]
+    if node.op_type == "Shape" and inputs[0] not in context.constants and inputs[0] not in context.host_values:
+        attributes = _attributes(node, start=0, end=None)
+        context.host_values.add(node.outputs[0])
+        return _ShapeOperation(node=node, input=inputs[0], start=attributes["start"], end=attributes["end"])
+    evaluator = _reference_evaluator(onnx_node, context.opset)
+    constants = {name: context.constants[name] for name in inputs if name in context.constants}
+    outputs = [name for name in node.outputs if name]
+    if len(constants) == len(set(inputs)):
+        context.constants.update(zip(outputs, (np.asarray(value) for value in evaluator.run(None, constants))))
+        return None
+    context.host_values.update(outputs)
+    return _HostOperation(node=node, evaluator=evaluator, constants=constants)
+
+
 COMPILERS: dict[str, _Compiler] = {
     "Abs": _elementwise(nn.Abs),
     "Acos": _elementwise(nn.Acos),
     "Acosh": _elementwise(nn.Acosh),
     "Add": _elementwise(nn.Add, arity=2),
+    "And": _elementwise(nn.LogicalAnd, arity=2, differentiable=False),
     "Asin": _elementwise(nn.Asin),
     "Asinh": _elementwise(nn.Asinh),
     "Atan": _elementwise(nn.Atan),
@@ -1029,6 +1497,7 @@ COMPILERS: dict[str, _Compiler] = {
     "BitwiseNot": _elementwise(nn.BitwiseNot, differentiable=False),
     "BitwiseOr": _elementwise(nn.BitwiseOr, arity=2, differentiable=False),
     "BitwiseXor": _elementwise(nn.BitwiseXor, arity=2, differentiable=False),
+    "Cast": _compile_cast,
     "Ceil": _elementwise(nn.Ceil),
     "Celu": _elementwise(nn.CELU, attributes={"alpha": ("alpha", 1.0)}),
     "Clip": _compile_clip,
@@ -1038,22 +1507,35 @@ COMPILERS: dict[str, _Compiler] = {
     "Cosh": _elementwise(nn.Cosh),
     "Div": _elementwise(nn.Div, arity=2),
     "Dropout": _compile_dropout,
+    "Equal": _elementwise(nn.Equal, arity=2, differentiable=False),
     "Elu": _elementwise(nn.ELU, attributes={"alpha": ("alpha", 1.0)}),
     "Erf": _elementwise(nn.Erf),
     "Exp": _elementwise(nn.Exp),
+    "Expand": _compile_expand,
     "Flatten": _compile_flatten,
     "Floor": _elementwise(nn.Floor),
+    "Gather": _compile_gather,
     "Gelu": _elementwise(nn.GELU, attributes={"approximate": ("approximate", "none")}),
     "Gemm": _compile_linear,
     "GlobalAveragePool": _compile_global_pool,
     "GlobalMaxPool": _compile_global_pool,
+    "Greater": _elementwise(nn.Greater, arity=2, differentiable=False),
+    "GreaterOrEqual": _elementwise(nn.GreaterOrEqual, arity=2, differentiable=False),
     "GroupNormalization": _compile_group_norm,
     "GRU": _compile_recurrent,
     "HardSigmoid": _elementwise(nn.HardSigmoid, attributes={"alpha": ("alpha", 0.2), "beta": ("beta", 0.5)}),
     "HardSwish": _elementwise(nn.HardSwish),
     "Identity": _compile_identity,
     "InstanceNormalization": _compile_instance_norm,
+    "IsInf": _elementwise(
+        nn.IsInf,
+        differentiable=False,
+        attributes={"detect_positive": ("detect_positive", 1), "detect_negative": ("detect_negative", 1)},
+    ),
+    "IsNaN": _elementwise(nn.IsNaN, differentiable=False),
     "LayerNormalization": _compile_trailing_norm,
+    "Less": _elementwise(nn.Less, arity=2, differentiable=False),
+    "LessOrEqual": _elementwise(nn.LessOrEqual, arity=2, differentiable=False),
     "LeakyRelu": _elementwise(nn.LeakyReLU, attributes={"negative_slope": ("alpha", 0.01)}),
     "Log": _elementwise(nn.Log),
     "LogSoftmax": _compile_softmax,
@@ -1065,10 +1547,17 @@ COMPILERS: dict[str, _Compiler] = {
     "Mish": _elementwise(nn.Mish),
     "Mul": _elementwise(nn.Mul, arity=2),
     "Neg": _elementwise(nn.Neg),
+    "Not": _elementwise(nn.LogicalNot, differentiable=False),
+    "Or": _elementwise(nn.LogicalOr, arity=2, differentiable=False),
     "Pow": _elementwise(nn.Pow, arity=2),
     "PRelu": _elementwise(nn.PReLU, arity=2),
     "Reciprocal": _elementwise(nn.Reciprocal),
+    "ReduceMax": _compile_reduce,
+    "ReduceMean": _compile_reduce,
+    "ReduceMin": _compile_reduce,
+    "ReduceSum": _compile_reduce,
     "Relu": _elementwise(nn.ReLU),
+    "Reshape": _compile_reshape,
     "RMSNormalization": _compile_trailing_norm,
     "RNN": _compile_recurrent,
     "Round": _elementwise(nn.Round),
@@ -1093,4 +1582,7 @@ COMPILERS: dict[str, _Compiler] = {
     "Tanh": _elementwise(nn.Tanh),
     "ThresholdedRelu": _elementwise(nn.Threshold, attributes={"threshold": ("alpha", 1.0)}, value=0.0),
     "Transpose": _compile_transpose,
+    "Unsqueeze": _compile_unsqueeze,
+    "Where": _compile_where,
+    "Xor": _elementwise(nn.LogicalXor, arity=2, differentiable=False),
 }

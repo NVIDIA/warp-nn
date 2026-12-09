@@ -27,6 +27,8 @@ import dataclasses
 from types import ModuleType
 import torch
 
+import warp as wp
+
 from ..._impl._specs import InputSpec, ModuleSpec
 
 
@@ -68,6 +70,17 @@ def _bitwise(name: str, torch_function: Callable[..., Any], num_inputs: int) -> 
         warp=lambda nn: getattr(nn, name)(),
         torch=lambda: torch_function,
         inputs=(InputSpec((FEATURES,), integer=True),) * num_inputs,
+        differentiable=False,
+    )
+
+
+def _non_differentiable(name: str, torch_function: Callable[..., Any], *inputs: InputSpec, **kwargs) -> ModuleSpec:
+    return ModuleSpec(
+        name=name,
+        category="operators",
+        warp=lambda nn: getattr(nn, name)(**kwargs),
+        torch=lambda: torch_function,
+        inputs=inputs or (InputSpec((FEATURES,)),),
         differentiable=False,
     )
 
@@ -134,6 +147,7 @@ _SIGNAL = InputSpec((CHANNELS, LENGTH))
 _IMAGE = InputSpec((CHANNELS, SIZE, SIZE))
 _POSITIVE = InputSpec((FEATURES,), low=0.1, high=2.0)
 _UNIT = InputSpec((FEATURES,), low=-0.9, high=0.9)
+_BOOLEAN = InputSpec((FEATURES,), boolean=True)
 
 SPECS: tuple[ModuleSpec, ...] = (
     # activations
@@ -245,22 +259,38 @@ SPECS: tuple[ModuleSpec, ...] = (
     _bitwise("BitwiseNot", torch.bitwise_not, 1),
     _bitwise("BitwiseOr", torch.bitwise_or, 2),
     _bitwise("BitwiseXor", torch.bitwise_xor, 2),
+    _non_differentiable("Cast", lambda x: x.to(torch.int32), dtype=wp.int32),
     _operator("Ceil", torch.ceil),
     _operator("Clip", _torch_clip, min_val=-0.5, max_val=0.5),
     _operator("Concatenate", _torch_concatenate, _VECTOR, _VECTOR, dim=-1),
     _operator("Cos", torch.cos),
     _operator("Cosh", torch.cosh),
     _operator("Div", torch.div, _VECTOR, InputSpec((FEATURES,), low=0.5, high=2.0)),
+    _non_differentiable("Equal", torch.eq, _VECTOR, _VECTOR),
     _operator("Erf", torch.erf),
     _operator("Exp", torch.exp),
     _operator("Floor", torch.floor),
+    _non_differentiable("Greater", torch.gt, _VECTOR, _VECTOR),
+    _non_differentiable("GreaterOrEqual", torch.ge, _VECTOR, _VECTOR),
+    _non_differentiable("IsInf", torch.isinf),
+    _non_differentiable("IsNaN", torch.isnan),
+    _non_differentiable("Less", torch.lt, _VECTOR, _VECTOR),
+    _non_differentiable("LessOrEqual", torch.le, _VECTOR, _VECTOR),
     _operator("Log", torch.log, _POSITIVE),
+    _non_differentiable("LogicalAnd", torch.logical_and, _BOOLEAN, _BOOLEAN),
+    _non_differentiable("LogicalNot", torch.logical_not, _BOOLEAN),
+    _non_differentiable("LogicalOr", torch.logical_or, _BOOLEAN, _BOOLEAN),
+    _non_differentiable("LogicalXor", torch.logical_xor, _BOOLEAN, _BOOLEAN),
     _operator("Max", torch.maximum, _VECTOR, _VECTOR),
     _operator("Min", torch.minimum, _VECTOR, _VECTOR),
     _operator("Mul", torch.mul, _VECTOR, _VECTOR),
     _operator("Neg", torch.neg),
     _operator("Pow", torch.pow, InputSpec((FEATURES,), low=0.5, high=2.0), _VECTOR),
     _operator("Reciprocal", torch.reciprocal, InputSpec((FEATURES,), low=0.5, high=2.0)),
+    _non_differentiable("ReduceMax", lambda x: torch.amax(x, dim=-1), axes=(-1,), keepdims=False),
+    _non_differentiable("ReduceMean", lambda x: torch.mean(x, dim=-1), axes=(-1,), keepdims=False),
+    _non_differentiable("ReduceMin", lambda x: torch.amin(x, dim=-1), axes=(-1,), keepdims=False),
+    _non_differentiable("ReduceSum", lambda x: torch.sum(x, dim=-1), axes=(-1,), keepdims=False),
     _operator("Round", torch.round),
     _operator("Sign", torch.sign),
     _operator("Sin", torch.sin),
@@ -270,4 +300,5 @@ SPECS: tuple[ModuleSpec, ...] = (
     _operator("Tan", torch.tan, _UNIT),
     _operator("Tanh", torch.tanh),
     _operator("Transpose", _torch_transpose, _SIGNAL, dims=(0, 2, 1)),
+    _non_differentiable("Where", torch.where, _BOOLEAN, _VECTOR, _VECTOR),
 )

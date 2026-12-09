@@ -19,6 +19,8 @@ The modules run sequence-first (as the ONNX layout), so only the reverse directi
 bidirectional output sequence need a conversion.
 """
 
+from typing import Any
+
 import warp as wp
 
 
@@ -38,3 +40,14 @@ def to_onnx_sequence(input: wp.array3d[wp.float32], reverse: int, output: wp.arr
         output[t, d, b, h] = input[output.shape[0] - 1 - t, b, d * output.shape[3] + h]
     else:
         output[t, d, b, h] = input[t, b, d * output.shape[3] + h]
+
+
+@wp.kernel(grid_stride=False)
+def gather_axis(data: wp.array3d(dtype=Any), indices: wp.array(dtype=Any), output: wp.array3d(dtype=Any)):
+    """Gather the slices of the middle axis of an ``(outer, axis, inner)`` array at the given indices into an
+    ``(outer, len(indices), inner)`` array. Negative indices count from the end of the axis."""
+    i, j, k = wp.tid()
+    index = int(indices[j])
+    if index < 0:
+        index += data.shape[1]
+    output[i, j, k] = data[i, index, k]
