@@ -12,9 +12,14 @@
   from them (with the ONNX reference implementation, once per input shape), e.g. the runtime target shape of a
   `Reshape` or `Expand`, or the indices of a `Gather` (`x[:, x.shape[1] - 1]`)
 - Fold the ONNX nodes whose inputs are all constants at load time, instead of rejecting them
+- Add the `mathdx_gemm` kernel configuration (`KernelConfig.mathdx_gemm` and `kernel_config(mathdx_gemm=...)`) to choose
+  whether the tile matrix multiplications of the linear and recurrent layers may use libmathdx (cuBLASDx)
 
 ### Changed
 - Update the minimum required Warp version to 1.19.0
+- Compile the tile matrix multiplications of the linear and recurrent layers with Warp's built-in GEMM by default,
+  instead of libmathdx (cuBLASDx), whose link-time compilation added seconds to every adapted tile of every layer
+  without being consistently faster on the modules' small tiles
 
 ### Fixed
 - Fix the tiled kernels launching no thread (zero) or raising (negative) for a non-positive configured `block_dim` with
