@@ -71,3 +71,20 @@ def test_kernel_config_tiles_as_tuples(capsys):
         (1, 2, 4, 8),
     )
     assert hash(config) == hash(dataclasses.replace(config))
+
+
+def test_kernel_config_mathdx_gemm(capsys):
+    # the tile matrix multiplications use Warp's built-in GEMM by default
+    default = get_kernel_config()
+    assert default.mathdx_gemm is False
+    assert default.gemm_module_options == {"enable_mathdx_gemm": False}
+    with kernel_config(mathdx_gemm=True):
+        config = get_kernel_config()
+        # Warp's configuration decides when cuBLASDx is allowed
+        assert config.mathdx_gemm is True and config.gemm_module_options is None
+        with kernel_config(block_dim=64):
+            # unspecified values are inherited from the enclosing context
+            assert get_kernel_config().mathdx_gemm is True
+    assert get_kernel_config() == default
+    # the GEMM backend keys the kernels of the modules
+    assert hash(config) != hash(default)

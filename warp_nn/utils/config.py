@@ -36,6 +36,7 @@ _TILE_2D = (16, 64)  # 1024 elements
 _TILE_3D = (4, 8, 32)  # 1024 elements
 _TILE_4D = (2, 4, 8, 16)  # 1024 elements
 _ADAPTIVE = True  # adapt the tiles (and block dimension) to the launched arrays
+_MATHDX_GEMM = False  # tile matrix multiplications use Warp's built-in GEMM, not libmathdx (cuBLASDx)
 # [end-default-config]
 
 _WARP_SIZE = 32
@@ -299,6 +300,16 @@ class KernelConfig:
     as they are.
     """
 
+    mathdx_gemm: bool = _MATHDX_GEMM
+    """Whether the tile matrix multiplications of the modules (e.g. linear and recurrent layers) may use libmathdx
+    (cuBLASDx).
+
+    The modules multiply small tiles (with no more elements than the configured tile, and reduction chunks of at most
+    16), for which cuBLASDx is not consistently faster than Warp's built-in GEMM, while its link-time compilation adds
+    seconds to every kernel that uses it (e.g. to each adapted tile of each layer). If false, the kernels use Warp's
+    built-in GEMM. If true, :attr:`warp.config.enable_mathdx_gemm` decides.
+    """
+
     def __post_init__(self) -> None:
         # a non-positive block dimension is the default one (as in Warp's launches). It is resolved here rather than
         # left to Warp, since the adaptation sizes the block from it (see _adapt_tile)
@@ -312,7 +323,17 @@ class KernelConfig:
     def _hash(self) -> int:
         # computed once (cached_property bypasses the frozen __setattr__): configurations key the kernels of the
         # modules, which are looked up at every launch
-        return hash((self.block_dim, self.tile_1d, self.tile_2d, self.tile_3d, self.tile_4d, self.adaptive))
+        return hash(
+            (self.block_dim, self.tile_1d, self.tile_2d, self.tile_3d, self.tile_4d, self.adaptive, self.mathdx_gemm)
+        )
+
+    @property
+    def gemm_module_options(self) -> dict[str, bool] | None:
+        """Module options of the kernels with tile matrix multiplications (see :attr:`mathdx_gemm`).
+
+        Give them to the kernel decorator (``@wp.kernel(module="unique", module_options=...)``).
+        """
+        return None if self.mathdx_gemm else {"enable_mathdx_gemm": False}
 
     @functools.cached_property
     def _adapted(self) -> dict[tuple, KernelConfig]:
@@ -388,6 +409,7 @@ def kernel_config(
     tile_3d: tuple[int, int, int] | None = None,
     tile_4d: tuple[int, int, int, int] | None = None,
     adaptive: bool | None = None,
+    mathdx_gemm: bool | None = None,
 ) -> Generator[None, None, None]:
     """Context manager that sets a thread-local configuration values.
 
@@ -400,6 +422,7 @@ def kernel_config(
     previous_tile_3d = getattr(_context, "tile_3d", None)
     previous_tile_4d = getattr(_context, "tile_4d", None)
     previous_adaptive = getattr(_context, "adaptive", None)
+    previous_mathdx_gemm = getattr(_context, "mathdx_gemm", None)
     # set new context values (keeping the previous ones for the unspecified values)
     # - tiles are stored as tuples (e.g. if given as lists), so that the configurations are hashable
     try:
@@ -409,6 +432,7 @@ def kernel_config(
         _context.tile_3d = previous_tile_3d if tile_3d is None else tuple(tile_3d)
         _context.tile_4d = previous_tile_4d if tile_4d is None else tuple(tile_4d)
         _context.adaptive = previous_adaptive if adaptive is None else adaptive
+        _context.mathdx_gemm = previous_mathdx_gemm if mathdx_gemm is None else mathdx_gemm
         yield
     # remove context value or restore previous one if it exists
     finally:
@@ -418,6 +442,7 @@ def kernel_config(
         _context.tile_3d = previous_tile_3d
         _context.tile_4d = previous_tile_4d
         _context.adaptive = previous_adaptive
+        _context.mathdx_gemm = previous_mathdx_gemm
 
 
 def get_kernel_config() -> KernelConfig:
@@ -430,4 +455,5 @@ def get_kernel_config() -> KernelConfig:
         tile_3d=_TILE_3D if (value := getattr(_context, "tile_3d", None)) is None else value,
         tile_4d=_TILE_4D if (value := getattr(_context, "tile_4d", None)) is None else value,
         adaptive=_ADAPTIVE if (value := getattr(_context, "adaptive", None)) is None else value,
+        mathdx_gemm=_MATHDX_GEMM if (value := getattr(_context, "mathdx_gemm", None)) is None else value,
     )

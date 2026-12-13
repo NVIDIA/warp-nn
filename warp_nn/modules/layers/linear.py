@@ -27,7 +27,7 @@ from ._common import reduction_chunk, tile_transposed_gemm_2d
 
 def _create_kernels(config: KernelConfig, *, include_bias: bool, residual_dim: int):
 
-    @wp.kernel(grid_stride=False, module="unique")
+    @wp.kernel(grid_stride=False, module="unique", module_options=config.gemm_module_options)
     def kernel(
         input: wp.array2d[float],  # (batch_size, in_features)
         weight: wp.array2d[float],  # (out_features, in_features)

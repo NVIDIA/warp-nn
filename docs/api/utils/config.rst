@@ -230,6 +230,16 @@ is also useful to benchmark specific tile shapes, since they are then used as th
     with kernel_config(tile_1d=(512,), block_dim=128, adaptive=False):
         relu = nn.ReLU()
 
+The tile matrix multiplications of the linear and recurrent layers use Warp's built-in GEMM by default
+(``mathdx_gemm=False``), so that each adapted configuration compiles in a fraction of a second. libmathdx (cuBLASDx)
+adds seconds of link-time compilation to every kernel that uses it, without being consistently faster on the small
+tiles of the modules. Set ``mathdx_gemm=True`` to let :attr:`warp.config.enable_mathdx_gemm` decide:
+
+.. code-block:: python
+
+    with kernel_config(mathdx_gemm=True):
+        linear = nn.Linear(256, 256)
+
 Custom kernels
 --------------
 

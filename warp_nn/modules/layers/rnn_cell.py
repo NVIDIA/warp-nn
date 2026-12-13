@@ -31,7 +31,7 @@ def _create_kernels(config: KernelConfig, *, include_bias: bool, residual_dim: i
     def activation(x: float):
         return wp.tanh(x)
 
-    @wp.kernel(grid_stride=False, module="unique")
+    @wp.kernel(grid_stride=False, module="unique", module_options=config.gemm_module_options)
     def kernel(
         input: wp.array2d[float],
         hidden: wp.array2d[float],
