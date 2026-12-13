@@ -15,13 +15,10 @@
 
 from typing import Any
 
-from functools import partial
-
 import warp as wp
 
-from warp_nn.modules._impl.kernel_factory import create_unary_kernels, log1p
-from warp_nn.modules.module import Module
-from warp_nn.utils import resolve_dim
+from warp_nn.modules._impl.elementwise_module import UnaryModule
+from warp_nn.modules._impl.kernel_factory import log1p
 
 
 def _create_function(*, beta: float, threshold: float):
@@ -40,7 +37,7 @@ def _create_function(*, beta: float, threshold: float):
     return function
 
 
-class Softplus(Module):
+class Softplus(UnaryModule):
     def __init__(self, *, beta: float = 1.0, threshold: float = 20.0, requires_grad: bool = True) -> None:
         r"""Softplus activation function.
 
@@ -59,15 +56,11 @@ class Softplus(Module):
 
         :raises ValueError: If ``beta`` is zero.
         """
-        super().__init__(requires_grad=requires_grad)
         if beta == 0.0:
             raise ValueError("The beta value for the Softplus function must be non-zero")
         self._beta = float(beta)
         self._threshold = float(threshold)
-        # runtime variables
-        self.kernels.factory = partial(
-            create_unary_kernels, function=_create_function(beta=self._beta, threshold=self._threshold)
-        )
+        super().__init__(_create_function(beta=self._beta, threshold=self._threshold), requires_grad=requires_grad)
 
     @property
     def beta(self):
@@ -88,22 +81,4 @@ class Softplus(Module):
 
         :raises TypeError: If the input array's data type or number of dimensions is not supported.
         """
-        dtype = input.dtype
-        shape = tuple(input.shape)
-        key = (shape, dtype)
-        config = self.config.adapt(shape, self.device)
-        kernel = self.kernels.select(config=config, key=(len(shape), dtype))
-        # cache output
-        output = self.cache.get(
-            key, lambda: wp.empty(shape, dtype=dtype, device=self.device, requires_grad=self.requires_grad)
-        )
-        # launch kernel
-        wp.launch_tiled(
-            kernel,
-            dim=resolve_dim(config=config, shape=shape, tiled=True),
-            inputs=[input],
-            outputs=[output],
-            device=self.device,
-            block_dim=config.block_dim,
-        )
-        return output
+        return self._forward(input)

@@ -15,13 +15,10 @@
 
 from typing import Any
 
-from functools import partial
-
 import warp as wp
 
-from warp_nn.modules._impl.kernel_factory import INT_DTYPES, create_binary_kernels
-from warp_nn.modules.module import Module
-from warp_nn.utils import resolve_dim
+from warp_nn.modules._impl.elementwise_module import BinaryModule
+from warp_nn.modules._impl.kernel_factory import INT_DTYPES
 
 
 def _create_function():
@@ -32,7 +29,7 @@ def _create_function():
     return function
 
 
-class BitwiseOr(Module):
+class BitwiseOr(BinaryModule):
     def __init__(self) -> None:
         r"""Bitwise OR (BitwiseOr) operation.
 
@@ -44,9 +41,7 @@ class BitwiseOr(Module):
 
         Integer operations are not differentiable, so the output arrays never require gradients.
         """
-        super().__init__(requires_grad=False)
-        # runtime variables
-        self.kernels.factory = partial(create_binary_kernels, function=_create_function(), dtypes=INT_DTYPES)
+        super().__init__(_create_function(), dtypes=INT_DTYPES)
 
     def __call__(self, a: wp.array, b: wp.array) -> wp.array:
         """Forward pass of the operation.
@@ -60,29 +55,4 @@ class BitwiseOr(Module):
         :raises TypeError: If the input arrays' data types differ, or if their data type or number of dimensions
             is not supported.
         """
-        dtype = a.dtype
-        shape = tuple(a.shape)
-        if tuple(b.shape) != shape:
-            raise ValueError(f"The input arrays must have the same shape (got {shape} and {tuple(b.shape)})")
-        if b.dtype != dtype:
-            raise TypeError(
-                f"The input arrays must have the same data type (got {dtype.__name__} and {b.dtype.__name__})"
-            )
-        key = (shape, dtype)
-        config = self.config.adapt(shape, self.device)
-        kernel = self.kernels.select(config=config, key=(len(shape), dtype))
-        # cache output
-        output = self.cache.get(
-            key, lambda: wp.empty(shape, dtype=dtype, device=self.device, requires_grad=self.requires_grad)
-        )
-        # launch kernel
-        wp.launch_tiled(
-            kernel,
-            dim=resolve_dim(config=config, shape=shape, tiled=True),
-            inputs=[a, b],
-            outputs=[output],
-            device=self.device,
-            block_dim=config.block_dim,
-            record_tape=False,
-        )
-        return output
+        return self._forward(a, b)

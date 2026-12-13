@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from functools import partial
+import functools
 
 import warp as wp
 
@@ -121,7 +121,7 @@ class Linear(Module):
         if initialize_parameters:
             self._initialize_parameters()
         # runtime variables
-        self.kernels.factory = partial(
+        self.kernels.factory = functools.partial(
             _create_kernels,
             include_bias=self.bias is not None,
             residual_dim=reduction_chunk(self.config, self.in_features),

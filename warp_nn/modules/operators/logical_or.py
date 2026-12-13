@@ -17,18 +17,19 @@ from typing import Any
 
 import warp as wp
 
-from warp_nn.modules._impl.elementwise_map import MapModule
+from warp_nn.modules._impl.elementwise_module import BinaryModule
+from warp_nn.modules._impl.kernel_factory import BOOL_DTYPES
 
 
-_SUPPORTED = (wp.bool,)
+def _create_function():
+    @wp.func
+    def function(a: Any, b: Any):
+        return wp.uint8(a or b)
+
+    return function
 
 
-@wp.func
-def _function(a: Any, b: Any):
-    return a | b
-
-
-class LogicalOr(MapModule):
+class LogicalOr(BinaryModule):
     def __init__(self) -> None:
         r"""Logical OR (LogicalOr) operation.
 
@@ -40,8 +41,7 @@ class LogicalOr(MapModule):
 
         The operation is not differentiable, so the output arrays never require gradients.
         """
-        super().__init__()
-        self._set_function(_function, signatures={dtype: (dtype, dtype, wp.bool) for dtype in _SUPPORTED}, packed=True)
+        super().__init__(_create_function(), dtypes=BOOL_DTYPES, output_dtype=wp.bool)
 
     def __call__(self, a: wp.array, b: wp.array) -> wp.array:
         """Forward pass of the operation.
@@ -55,8 +55,4 @@ class LogicalOr(MapModule):
         :raises TypeError: If the input arrays' data types differ, or if their data type or number of dimensions
             is not supported.
         """
-        if b.dtype != a.dtype:
-            raise TypeError(
-                f"The input arrays must have the same data type (got {a.dtype.__name__} and {b.dtype.__name__})"
-            )
-        return self._map(a, b, output_dtype=wp.bool, key=a.dtype)
+        return self._forward(a, b)

@@ -15,13 +15,9 @@
 
 from typing import Any
 
-from functools import partial
-
 import warp as wp
 
-from warp_nn.modules._impl.kernel_factory import create_unary_kernels
-from warp_nn.modules.module import Module
-from warp_nn.utils import resolve_dim
+from warp_nn.modules._impl.elementwise_module import UnaryModule
 
 
 def _create_function(*, lambd: float, bias: float):
@@ -36,7 +32,7 @@ def _create_function(*, lambd: float, bias: float):
     return function
 
 
-class Shrink(Module):
+class Shrink(UnaryModule):
     def __init__(self, *, lambd: float = 0.5, bias: float = 0.0, requires_grad: bool = True) -> None:
         r"""Shrink activation function.
 
@@ -63,13 +59,9 @@ class Shrink(Module):
         :param bias: The bias value subtracted from (added to) the values above (below) the threshold.
         :param requires_grad: Whether the cached output arrays of the module require gradients.
         """
-        super().__init__(requires_grad=requires_grad)
         self._lambd = float(lambd)
         self._bias = float(bias)
-        # runtime variables
-        self.kernels.factory = partial(
-            create_unary_kernels, function=_create_function(lambd=self._lambd, bias=self._bias)
-        )
+        super().__init__(_create_function(lambd=self._lambd, bias=self._bias), requires_grad=requires_grad)
 
     @property
     def lambd(self) -> float:
@@ -90,22 +82,4 @@ class Shrink(Module):
 
         :raises TypeError: If the input array's data type or number of dimensions is not supported.
         """
-        dtype = input.dtype
-        shape = tuple(input.shape)
-        key = (shape, dtype)
-        config = self.config.adapt(shape, self.device)
-        kernel = self.kernels.select(config=config, key=(len(shape), dtype))
-        # cache output
-        output = self.cache.get(
-            key, lambda: wp.empty(shape, dtype=dtype, device=self.device, requires_grad=self.requires_grad)
-        )
-        # launch kernel
-        wp.launch_tiled(
-            kernel,
-            dim=resolve_dim(config=config, shape=shape, tiled=True),
-            inputs=[input],
-            outputs=[output],
-            device=self.device,
-            block_dim=config.block_dim,
-        )
-        return output
+        return self._forward(input)

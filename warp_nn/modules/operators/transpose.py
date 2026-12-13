@@ -17,12 +17,9 @@ from collections.abc import Sequence
 
 import warp as wp
 
-from warp_nn.modules._impl.kernel_factory import FLOAT_DTYPES, INT_DTYPES
+from warp_nn.modules._impl.kernel_factory import ALL_DTYPES
 from warp_nn.modules.module import Module
 from warp_nn.utils import copy, overlap
-
-
-_SUPPORTED_DTYPES = (*FLOAT_DTYPES, *INT_DTYPES, wp.bool)
 
 
 class Transpose(Module):
@@ -91,8 +88,8 @@ class Transpose(Module):
             raise ValueError(f"The input array is on device {input.device}, expected {self.device}")
         dtype = input.dtype
         shape = input.shape
-        if dtype not in _SUPPORTED_DTYPES:
-            supported = ", ".join(t.__name__ for t in _SUPPORTED_DTYPES)
+        if dtype not in ALL_DTYPES:
+            supported = ", ".join(t.__name__ for t in ALL_DTYPES)
             raise TypeError(f"Unsupported data type {dtype.__name__} (supported: {supported})")
         dims = self._resolve_dims(len(shape))
         output_shape = tuple(shape[dim] for dim in dims)

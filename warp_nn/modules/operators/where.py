@@ -14,41 +14,31 @@
 # limitations under the License.
 
 import functools
-from functools import partial
 
 import warp as wp
 
-from warp_nn.modules._impl.elementwise_map import LazyMapKernels, MapModule, tile_dtype
-from warp_nn.modules._impl.kernel_factory import FLOAT_DTYPES, INT_DTYPES
+from warp_nn.modules._impl.elementwise_module import TernaryModule
+from warp_nn.modules._impl.kernel_factory import ALL_DTYPES
 
 
-_SUPPORTED = (*FLOAT_DTYPES, *INT_DTYPES, wp.bool)
-
-
-@functools.cache
+@functools.cache  # the same function for each number of dimensions: the generic kernels are defined by function
 def _create_function(dtype: type):
-    # concrete argument types (captured by closure), since tile_map with three tiles cannot call a generic function.
-    # Booleans are processed as uint8 (0 or 1), see warp_nn.modules._impl.elementwise_map
-    value_type = tile_dtype(dtype)
+    if dtype is wp.bool:
 
-    @wp.func
-    def function(condition: wp.uint8, a: value_type, b: value_type):
-        return wp.where(condition != wp.uint8(0), a, b)
+        @wp.func
+        def function(condition: wp.bool, a: dtype, b: dtype):
+            return wp.uint8(wp.where(condition, a, b))  # tile_map cannot return Booleans
+
+    else:
+
+        @wp.func
+        def function(condition: wp.bool, a: dtype, b: dtype):
+            return wp.where(condition, a, b)
 
     return function
 
 
-def _signature(dtype: type) -> tuple[type, ...] | None:
-    return (wp.bool, dtype, dtype, dtype) if dtype in _SUPPORTED else None
-
-
-def _lanes(dtype: type) -> tuple[wp.Function, tuple[type, ...]] | None:
-    # the function and data types processing contiguous arrays four elements at a time (see MapModule._set_lanes)
-    signature = _signature(dtype)
-    return None if signature is None else (_create_function(dtype), signature)
-
-
-class Where(MapModule):
+class Where(TernaryModule):
     def __init__(self) -> None:
         r"""Element selection (Where) operation.
 
@@ -60,9 +50,11 @@ class Where(MapModule):
 
         The operation is not differentiable, so the output arrays never require gradients.
         """
-        super().__init__()
-        self.kernels.factory = partial(LazyMapKernels, function=_create_function, signature=_signature)
-        self._set_lanes(_lanes)
+        super().__init__(_create_function, dtypes=ALL_DTYPES)
+
+    def _signature(self, dtype: type) -> tuple[type, ...]:
+        # a Boolean condition, and the arrays to select from (and the output) of the data type
+        return (wp.bool, dtype, dtype, dtype)
 
     def __call__(self, condition: wp.array, a: wp.array, b: wp.array) -> wp.array:
         """Forward pass of the operation.
@@ -78,10 +70,6 @@ class Where(MapModule):
         :raises TypeError: If the data types of ``a`` and ``b`` differ, or if a data type or the number of dimensions
             is not supported.
         """
-        if b.dtype != a.dtype:
-            raise TypeError(
-                f"The arrays to select from must have the same data type (got {a.dtype.__name__} and {b.dtype.__name__})"
-            )
         if condition.dtype is not wp.bool:
             raise TypeError(f"Unsupported input: {condition.dtype.__name__} arrays as condition (supported: bool)")
-        return self._map(condition, a, b, output_dtype=a.dtype, key=a.dtype)
+        return self._forward(condition, a, b, dtype=a.dtype)

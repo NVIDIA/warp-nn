@@ -18,8 +18,8 @@
 import pytest
 
 import doctest
+import functools
 import inspect
-from functools import reduce
 from types import ModuleType
 
 import numpy as np
@@ -35,7 +35,7 @@ wp.init()
 def _owner(module: ModuleType, test: doctest.DocTest) -> str:
     """Name of the class or module that owns a docstring example (classes and modules own their docstring)."""
     path = test.name.removeprefix(module.__name__).lstrip(".")
-    documented = reduce(getattr, path.split("."), module) if path else module
+    documented = functools.reduce(getattr, path.split("."), module) if path else module
     return test.name if inspect.isclass(documented) or inspect.ismodule(documented) else test.name.rpartition(".")[0]
 
 

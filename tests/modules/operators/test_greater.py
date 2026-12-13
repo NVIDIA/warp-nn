@@ -40,7 +40,8 @@ def _sample(dtype, shape):
 
 @pytest.mark.parametrize("ndim", [1, 2, 3])
 # 7 elements per dimension: partial tiles, elements processed one by one; 8: four elements at a time
-@pytest.mark.parametrize("size", [7, 8], ids=["elements", "lanes"])
+# sizes per dimension that are not (7) and are (8) multiples of 4
+@pytest.mark.parametrize("size", [7, 8])
 @pytest.mark.parametrize(
     "dtype", [wp.float16, wp.float32, wp.float64, wp.int8, wp.int32, wp.uint64], ids=lambda dtype: dtype.__name__
 )

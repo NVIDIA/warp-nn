@@ -39,8 +39,8 @@ def _sample(dtype, shape):
 
 
 @pytest.mark.parametrize("ndim", [1, 2, 3])
-# 7 elements per dimension: Booleans processed as bytes; 8: as words packing four Booleans
-@pytest.mark.parametrize("size", [7, 8], ids=["bytes", "words"])
+# sizes per dimension that are not (7) and are (8) multiples of 4
+@pytest.mark.parametrize("size", [7, 8])
 @pytest.mark.parametrize("dtype", [wp.bool], ids=lambda dtype: dtype.__name__)
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 def test_forward(capsys, device, dtype, size, ndim):
@@ -56,7 +56,7 @@ def test_forward(capsys, device, dtype, size, ndim):
 
 def test_unsupported_input(capsys):
     check_unsupported_input(module=nn.LogicalAnd(), dtype=wp.bool, num_inputs=2)
-    # the words packing four Booleans are internal: not listed as supported
+    # only Booleans are listed as supported
     with pytest.raises(TypeError, match=r"arrays of bool\)$"):
         nn.LogicalAnd().to("cpu")(wp.zeros(4, dtype=wp.int32, device="cpu"), wp.zeros(4, dtype=wp.int32, device="cpu"))
 

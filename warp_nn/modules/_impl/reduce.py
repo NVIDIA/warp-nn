@@ -16,19 +16,18 @@
 """Reductions of arrays over some of their dimensions, as reductions of the rows of a 2D array.
 
 The rows are reduced by tiles covering whole rows (several rows per thread block, reduced along the tile rows), read
-four elements at a time when they can be (see :py:func:`~warp_nn.modules._impl.elementwise_map.lanes_dtype`). Rows too
-long for a tile are reduced with one thread block per row.
+four elements at a time (as 4-vectors) when they can be. Rows too long for a tile are reduced with one thread block per
+row.
 """
 
 from typing import Any, Sequence
 
 import dataclasses
+import functools
 import math
-from functools import cache, partial
 
 import warp as wp
 
-from warp_nn.modules._impl.elementwise_map import lanes_dtype
 from warp_nn.modules._impl.kernel_factory import FLOAT_DTYPES
 from warp_nn.modules.module import Module
 from warp_nn.utils import KernelConfig, copy
@@ -37,6 +36,11 @@ from warp_nn.utils import KernelConfig, copy
 _WARP_SIZE = 32
 _ELEMENTS_PER_THREAD = 4  # elements of a row that each thread of the block combines (at least), before the block
 _LANES = 4  # elements read together from the rows that can be read four elements at a time
+
+
+def _lanes_dtype(dtype: type) -> type:
+    # the 4-vector holding the elements read together
+    return wp.types.vector(length=_LANES, dtype=dtype)
 
 
 REDUCTIONS = ("sum", "max", "min")
@@ -83,7 +87,7 @@ def _to_float32(x: Any):
 _COMBINE_LANES = {"sum": _sum_lanes, "max": _max_lanes, "min": _min_lanes}
 
 
-@cache
+@functools.cache
 def _combine_function(reduction: str, dtype: type) -> wp.Function:
     # the NaN-propagating maximum or minimum of two floating-point values of a data type, with concrete argument types
     # (captured by closure): tile_reduce cannot call a generic (Any) function
@@ -240,7 +244,7 @@ def create_reduce_kernels(
                     float32=float32,
                 )
                 for dtype in kernel_dtypes:
-                    row_dtype = lanes_dtype(dtype) if lanes else dtype
+                    row_dtype = _lanes_dtype(dtype) if lanes else dtype
                     kernels[("tile", dtype, lanes, exact)] = wp.overload(
                         kernel, [wp.array2d(dtype=row_dtype), wp.array1d(dtype=dtype)]
                     )
@@ -266,7 +270,7 @@ def _rows_view(array: wp.array, rows: int, cols: int, lanes: bool) -> wp.array:
     # a contiguous array as a 2D array of rows (of 4-vectors if lanes)
     if lanes:
         return wp.array(
-            ptr=array.ptr, dtype=lanes_dtype(array.dtype), shape=(rows, cols), device=array.device, copy=False
+            ptr=array.ptr, dtype=_lanes_dtype(array.dtype), shape=(rows, cols), device=array.device, copy=False
         )
     return array.reshape((rows, cols))
 
@@ -307,7 +311,9 @@ class ReduceModule(Module):
             raise ValueError(f"The axes {self._axes} contain duplicated values")
         self._keepdims = bool(keepdims)
         self._dtypes = tuple(dtypes)
-        self.kernels.factory = partial(create_reduce_kernels, reduction=reduction, finish=finish, dtypes=self._dtypes)
+        self.kernels.factory = functools.partial(
+            create_reduce_kernels, reduction=reduction, finish=finish, dtypes=self._dtypes
+        )
 
     @property
     def axes(self) -> tuple[int, ...] | None:

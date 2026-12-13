@@ -40,7 +40,8 @@ def _sample(dtype, shape):
 
 @pytest.mark.parametrize("ndim", [1, 2, 3])
 # 7 elements per dimension: partial tiles, elements processed one by one; 8: four elements at a time
-@pytest.mark.parametrize("size", [7, 8], ids=["elements", "lanes"])
+# sizes per dimension that are not (7) and are (8) multiples of 4
+@pytest.mark.parametrize("size", [7, 8])
 @pytest.mark.parametrize("dtype", [wp.float32, wp.int32, wp.bool], ids=lambda dtype: dtype.__name__)
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 def test_forward(capsys, device, dtype, size, ndim):
@@ -58,7 +59,7 @@ def test_unsupported_input(capsys):
     for shape, dtype in [((2, 2), wp.vec3), ((2,) * 4, wp.float32)]:
         with pytest.raises(TypeError, match="Unsupported input"):
             module(wp.zeros(shape, dtype=dtype, device="cpu"), wp.zeros(shape, dtype=dtype, device="cpu"))
-    # uint32 is a supported data type (unlike the words of the logical operators)
+    # the supported data types (e.g. uint32) are listed in the error message
     with pytest.raises(TypeError, match="uint32"):
         module(wp.zeros((2, 2), dtype=wp.vec3, device="cpu"), wp.zeros((2, 2), dtype=wp.vec3, device="cpu"))
 

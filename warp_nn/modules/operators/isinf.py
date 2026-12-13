@@ -15,27 +15,24 @@
 
 from typing import Any
 
-import functools
-
 import warp as wp
 
-from warp_nn.modules._impl.elementwise_map import MapModule
+from warp_nn.modules._impl.elementwise_module import UnaryModule
 from warp_nn.modules._impl.kernel_factory import FLOAT_DTYPES
 
 
-@functools.cache  # one function per detection setting: the kernels are cached by function
-def _create_function(detect_positive: bool, detect_negative: bool):
+def _create_function(*, detect_positive: bool, detect_negative: bool):
     @wp.func
     def function(x: Any):
         detected = wp.isinf(x) and (
             (x > x.dtype(0.0) and wp.static(detect_positive)) or (x < x.dtype(0.0) and wp.static(detect_negative))
         )
-        return wp.where(detected, wp.uint8(1), wp.uint8(0))
+        return wp.uint8(detected)
 
     return function
 
 
-class IsInf(MapModule):
+class IsInf(UnaryModule):
     def __init__(self, *, detect_positive: bool = True, detect_negative: bool = True) -> None:
         r"""Infinity test (IsInf) operation.
 
@@ -50,12 +47,12 @@ class IsInf(MapModule):
         :param detect_positive: Whether positive infinity is detected.
         :param detect_negative: Whether negative infinity is detected.
         """
-        super().__init__()
         self._detect_positive = bool(detect_positive)
         self._detect_negative = bool(detect_negative)
-        self._set_function(
-            _create_function(self._detect_positive, self._detect_negative),
-            signatures={dtype: (dtype, wp.bool) for dtype in FLOAT_DTYPES},
+        super().__init__(
+            _create_function(detect_positive=self._detect_positive, detect_negative=self._detect_negative),
+            dtypes=FLOAT_DTYPES,
+            output_dtype=wp.bool,
         )
 
     @property
@@ -78,4 +75,4 @@ class IsInf(MapModule):
         :raises ValueError: If the input array is not on the module's device.
         :raises TypeError: If the input array's data type or number of dimensions is not supported.
         """
-        return self._map(input, output_dtype=wp.bool, key=input.dtype)
+        return self._forward(input)

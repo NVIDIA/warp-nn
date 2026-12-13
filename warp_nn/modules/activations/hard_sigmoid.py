@@ -15,13 +15,9 @@
 
 from typing import Any
 
-from functools import partial
-
 import warp as wp
 
-from warp_nn.modules._impl.kernel_factory import create_unary_kernels
-from warp_nn.modules.module import Module
-from warp_nn.utils import resolve_dim
+from warp_nn.modules._impl.elementwise_module import UnaryModule
 
 
 def _create_function(*, alpha: float, beta: float):
@@ -37,7 +33,7 @@ def _create_function(*, alpha: float, beta: float):
     return function
 
 
-class HardSigmoid(Module):
+class HardSigmoid(UnaryModule):
     def __init__(self, *, alpha: float = 1.0 / 6.0, beta: float = 0.5, requires_grad: bool = True) -> None:
         r"""Hard Sigmoid activation function.
 
@@ -56,13 +52,9 @@ class HardSigmoid(Module):
         :param beta: The offset of the linear region.
         :param requires_grad: Whether the cached output arrays of the module require gradients.
         """
-        super().__init__(requires_grad=requires_grad)
         self._alpha = float(alpha)
         self._beta = float(beta)
-        # runtime variables
-        self.kernels.factory = partial(
-            create_unary_kernels, function=_create_function(alpha=self._alpha, beta=self._beta)
-        )
+        super().__init__(_create_function(alpha=self._alpha, beta=self._beta), requires_grad=requires_grad)
 
     @property
     def alpha(self) -> float:
@@ -83,22 +75,4 @@ class HardSigmoid(Module):
 
         :raises TypeError: If the input array's data type or number of dimensions is not supported.
         """
-        dtype = input.dtype
-        shape = tuple(input.shape)
-        key = (shape, dtype)
-        config = self.config.adapt(shape, self.device)
-        kernel = self.kernels.select(config=config, key=(len(shape), dtype))
-        # cache output
-        output = self.cache.get(
-            key, lambda: wp.empty(shape, dtype=dtype, device=self.device, requires_grad=self.requires_grad)
-        )
-        # launch kernel
-        wp.launch_tiled(
-            kernel,
-            dim=resolve_dim(config=config, shape=shape, tiled=True),
-            inputs=[input],
-            outputs=[output],
-            device=self.device,
-            block_dim=config.block_dim,
-        )
-        return output
+        return self._forward(input)

@@ -15,59 +15,38 @@
 
 from typing import Any
 
-from functools import partial
+import functools
 
 import warp as wp
 
-from warp_nn.modules._impl.elementwise_map import LazyMapKernels, MapModule
-from warp_nn.modules._impl.kernel_factory import FLOAT_DTYPES, INT_DTYPES
-from warp_nn.utils import KernelConfig
+from warp_nn.modules._impl.elementwise_module import UnaryModule
+from warp_nn.modules._impl.kernel_factory import ALL_DTYPES
 
 
-_SUPPORTED = (*FLOAT_DTYPES, *INT_DTYPES, wp.bool)
-
-
-def _create_function(source: type, target: type):
-    # the data types are captured by closure: Warp resolves them when generating the code.
-    # Booleans are processed as uint8 (0 or 1), see warp_nn.modules._impl.elementwise_map
-    source_type, target_type = source, target
-    if source is wp.bool and target is wp.bool:
+@functools.cache  # the same function for each number of dimensions: the generic kernels are defined by function
+def _create_function(source_dtype: type, target_dtype: type):
+    if source_dtype is wp.bool and target_dtype is wp.bool:
 
         @wp.func
         def function(x: Any):
-            return x
+            return wp.uint8(x)
 
-    elif source is wp.bool:
-
-        @wp.func
-        def function(x: Any):
-            return target_type(x)
-
-    elif target is wp.bool:
+    elif target_dtype is wp.bool:
 
         @wp.func
         def function(x: Any):
-            return wp.where(x != source_type(0), wp.uint8(1), wp.uint8(0))
+            return wp.uint8(x != source_dtype(0))
 
-    else:
+    else:  # including from Booleans: target_dtype(x) with x a bool
 
         @wp.func
         def function(x: Any):
-            return target_type(x)
+            return target_dtype(x)
 
     return function
 
 
-def _create_kernels(*, config: KernelConfig, target: type) -> LazyMapKernels:
-    # kernels for the source data types that are cast, created on first use
-    return LazyMapKernels(
-        config=config,
-        function=lambda source: _create_function(source, target),
-        signature=lambda source: (source, target) if source in _SUPPORTED else None,
-    )
-
-
-class Cast(MapModule):
+class Cast(UnaryModule):
     def __init__(self, dtype: type) -> None:
         r"""Data type conversion (Cast) operation.
 
@@ -85,12 +64,11 @@ class Cast(MapModule):
 
         :raises TypeError: If the output data type is not supported.
         """
-        super().__init__()
-        if dtype not in _SUPPORTED:
-            names = ", ".join(t.__name__ for t in _SUPPORTED)
+        if dtype not in ALL_DTYPES:
+            names = ", ".join(t.__name__ for t in ALL_DTYPES)
             raise TypeError(f"Unsupported data type {getattr(dtype, '__name__', dtype)} (supported: {names})")
         self._dtype = dtype
-        self.kernels.factory = partial(_create_kernels, target=dtype)
+        super().__init__(functools.partial(_create_function, target_dtype=dtype), dtypes=ALL_DTYPES, output_dtype=dtype)
 
     @property
     def dtype(self) -> type:
@@ -107,6 +85,4 @@ class Cast(MapModule):
         :raises ValueError: If the input array is not on the module's device.
         :raises TypeError: If the input array's data type or number of dimensions is not supported.
         """
-        if input.ndim not in (1, 2, 3):
-            raise TypeError(f"Unsupported input: {input.ndim}D arrays (supported: 1D to 3D arrays)")
-        return self._map(input, output_dtype=self._dtype, key=input.dtype)
+        return self._forward(input)

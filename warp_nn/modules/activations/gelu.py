@@ -15,13 +15,9 @@
 
 from typing import Any, Literal
 
-from functools import partial
-
 import warp as wp
 
-from warp_nn.modules._impl.kernel_factory import create_unary_kernels
-from warp_nn.modules.module import Module
-from warp_nn.utils import resolve_dim
+from warp_nn.modules._impl.elementwise_module import UnaryModule
 
 
 @wp.func
@@ -74,7 +70,7 @@ def _create_function(*, approximate: str):
     return function
 
 
-class GELU(Module):
+class GELU(UnaryModule):
     def __init__(self, *, approximate: Literal["none", "tanh"] = "none", requires_grad: bool = True) -> None:
         r"""Gaussian Error Linear Unit (GELU) activation function.
 
@@ -96,12 +92,10 @@ class GELU(Module):
 
         :raises ValueError: If the approximation algorithm is not supported.
         """
-        super().__init__(requires_grad=requires_grad)
         if approximate not in ("none", "tanh"):
             raise ValueError(f"Unsupported GELU approximation '{approximate}' (supported: 'none', 'tanh')")
         self._approximate = approximate
-        # runtime variables
-        self.kernels.factory = partial(create_unary_kernels, function=_create_function(approximate=self._approximate))
+        super().__init__(_create_function(approximate=self._approximate), requires_grad=requires_grad)
 
     @property
     def approximate(self) -> str:
@@ -117,22 +111,4 @@ class GELU(Module):
 
         :raises TypeError: If the input array's data type or number of dimensions is not supported.
         """
-        dtype = input.dtype
-        shape = tuple(input.shape)
-        key = (shape, dtype)
-        config = self.config.adapt(shape, self.device)
-        kernel = self.kernels.select(config=config, key=(len(shape), dtype))
-        # cache output
-        output = self.cache.get(
-            key, lambda: wp.empty(shape, dtype=dtype, device=self.device, requires_grad=self.requires_grad)
-        )
-        # launch kernel
-        wp.launch_tiled(
-            kernel,
-            dim=resolve_dim(config=config, shape=shape, tiled=True),
-            inputs=[input],
-            outputs=[output],
-            device=self.device,
-            block_dim=config.block_dim,
-        )
-        return output
+        return self._forward(input)

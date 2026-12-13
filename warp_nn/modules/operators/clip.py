@@ -17,13 +17,9 @@ from __future__ import annotations
 
 from typing import Any
 
-from functools import partial
-
 import warp as wp
 
-from warp_nn.modules._impl.kernel_factory import create_unary_kernels
-from warp_nn.modules.module import Module
-from warp_nn.utils import resolve_dim
+from warp_nn.modules._impl.elementwise_module import UnaryModule
 
 
 def _create_function(*, min_val: float, max_val: float):
@@ -41,7 +37,7 @@ def _create_function(*, min_val: float, max_val: float):
     return function
 
 
-class Clip(Module):
+class Clip(UnaryModule):
     def __init__(
         self, min_val: float | None = None, max_val: float | None = None, *, requires_grad: bool = True
     ) -> None:
@@ -59,17 +55,15 @@ class Clip(Module):
         :param max_val: The upper bound of the interval. If None, the values are not bounded above.
         :param requires_grad: Whether the cached output arrays of the module require gradients.
         """
-        super().__init__(requires_grad=requires_grad)
         # the values are converted to Python floats, since they are embedded in the kernels
         self._min_val = None if min_val is None else float(min_val)
         self._max_val = None if max_val is None else float(max_val)
-        # runtime variables
-        self.kernels.factory = partial(
-            create_unary_kernels,
-            function=_create_function(
+        super().__init__(
+            _create_function(
                 min_val=float("-inf") if min_val is None else self._min_val,
                 max_val=float("inf") if max_val is None else self._max_val,
             ),
+            requires_grad=requires_grad,
         )
 
     @property
@@ -91,22 +85,4 @@ class Clip(Module):
 
         :raises TypeError: If the input array's data type or number of dimensions is not supported.
         """
-        dtype = input.dtype
-        shape = tuple(input.shape)
-        key = (shape, dtype)
-        config = self.config.adapt(shape, self.device)
-        kernel = self.kernels.select(config=config, key=(len(shape), dtype))
-        # cache output
-        output = self.cache.get(
-            key, lambda: wp.empty(shape, dtype=dtype, device=self.device, requires_grad=self.requires_grad)
-        )
-        # launch kernel
-        wp.launch_tiled(
-            kernel,
-            dim=resolve_dim(config=config, shape=shape, tiled=True),
-            inputs=[input],
-            outputs=[output],
-            device=self.device,
-            block_dim=config.block_dim,
-        )
-        return output
+        return self._forward(input)

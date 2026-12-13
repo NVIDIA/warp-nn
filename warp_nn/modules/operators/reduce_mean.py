@@ -21,9 +21,12 @@ from warp_nn.modules._impl.kernel_factory import FLOAT_DTYPES
 from warp_nn.modules._impl.reduce import ReduceModule
 
 
-@wp.func
-def _finish(a: Any, n: int):
-    return a / a.dtype(n)
+def _create_function():
+    @wp.func
+    def function(a: Any, n: int):
+        return a / a.dtype(n)
+
+    return function
 
 
 class ReduceMean(ReduceModule):
@@ -47,4 +50,4 @@ class ReduceMean(ReduceModule):
 
         :raises ValueError: If ``axes`` contains duplicated values.
         """
-        super().__init__(axes=axes, keepdims=keepdims, reduction="sum", finish=_finish, dtypes=FLOAT_DTYPES)
+        super().__init__(axes=axes, keepdims=keepdims, reduction="sum", finish=_create_function(), dtypes=FLOAT_DTYPES)

@@ -16,7 +16,7 @@
 import pytest
 
 import dataclasses
-from functools import partial
+import functools
 
 import numpy as np
 import warp as wp
@@ -314,7 +314,7 @@ def test_module_kernels(capsys):
         kernels.select(config=config)
     with pytest.raises(TypeError, match="kernel factory must be callable, got dict"):
         kernels.factory = {}
-    factory = partial(create_kernels, value=1)
+    factory = functools.partial(create_kernels, value=1)
     kernels.factory = factory
     assert kernels.factory is factory
     # the kernels are created the first time a configuration is requested, with the arguments bound to the factory,
@@ -339,7 +339,7 @@ def test_module_kernels(capsys):
         cache.set_enabled(True)
     assert calls == [config, other]
     # setting another factory discards the kernels created by the previous one
-    kernels.factory = partial(create_kernels, value=2)
+    kernels.factory = functools.partial(create_kernels, value=2)
     assert len(kernels) == 0
     assert kernels.select(config=config) == (config, 2)
     assert calls == [config, other, config]

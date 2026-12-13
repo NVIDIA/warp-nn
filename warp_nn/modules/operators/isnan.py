@@ -17,20 +17,19 @@ from typing import Any
 
 import warp as wp
 
-from warp_nn.modules._impl.elementwise_map import MapModule
-from warp_nn.modules._impl.kernel_factory import FLOAT_DTYPES, INT_DTYPES
+from warp_nn.modules._impl.elementwise_module import UnaryModule
+from warp_nn.modules._impl.kernel_factory import FLOAT_DTYPES
 
 
-_DTYPES = (*FLOAT_DTYPES, *INT_DTYPES)
-_SUPPORTED = FLOAT_DTYPES
+def _create_function():
+    @wp.func
+    def function(x: Any):
+        return wp.uint8(wp.isnan(x))
+
+    return function
 
 
-@wp.func
-def _function(x: Any):
-    return wp.where(wp.isnan(x), wp.uint8(1), wp.uint8(0))
-
-
-class IsNaN(MapModule):
+class IsNaN(UnaryModule):
     def __init__(self) -> None:
         r"""Not-a-number test (IsNaN) operation.
 
@@ -42,8 +41,7 @@ class IsNaN(MapModule):
 
         The operation is not differentiable, so the output arrays never require gradients.
         """
-        super().__init__()
-        self._set_function(_function, signatures={dtype: (dtype, wp.bool) for dtype in _SUPPORTED})
+        super().__init__(_create_function(), dtypes=FLOAT_DTYPES, output_dtype=wp.bool)
 
     def __call__(self, input: wp.array) -> wp.array:
         """Forward pass of the operation.
@@ -55,4 +53,4 @@ class IsNaN(MapModule):
         :raises ValueError: If the input array is not on the module's device.
         :raises TypeError: If the input array's data type or number of dimensions is not supported.
         """
-        return self._map(input, output_dtype=wp.bool, key=input.dtype)
+        return self._forward(input)

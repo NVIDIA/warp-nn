@@ -21,9 +21,12 @@ from warp_nn.modules._impl.kernel_factory import FLOAT_DTYPES, INT_DTYPES
 from warp_nn.modules._impl.reduce import ReduceModule
 
 
-@wp.func
-def _finish(a: Any, n: int):
-    return a
+def _create_function():
+    @wp.func
+    def function(a: Any, n: int):
+        return a
+
+    return function
 
 
 class ReduceMax(ReduceModule):
@@ -52,6 +55,6 @@ class ReduceMax(ReduceModule):
             axes=axes,
             keepdims=keepdims,
             reduction="max",
-            finish=_finish,
+            finish=_create_function(),
             dtypes=(*FLOAT_DTYPES, *INT_DTYPES),
         )

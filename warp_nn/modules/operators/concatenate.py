@@ -15,11 +15,11 @@
 
 from typing import Any
 
-from functools import partial
+import functools
 
 import warp as wp
 
-from warp_nn.modules._impl.kernel_factory import INT_DTYPES, OverloadedKernels, create_unary_kernels
+from warp_nn.modules._impl.kernel_factory import FLOAT_DTYPES, INT_DTYPES, OverloadedKernels, create_elementwise_kernels
 from warp_nn.modules.module import Module
 from warp_nn.utils import KernelConfig, resolve_dim
 
@@ -33,10 +33,12 @@ def _create_function():
 
 
 def _create_kernels(*, config: KernelConfig, function: wp.Function) -> OverloadedKernels:
+    def create(dtypes: tuple[type, ...]) -> OverloadedKernels:
+        signatures = {dtype: (dtype, dtype) for dtype in dtypes}
+        return create_elementwise_kernels(config=config, function=lambda dtype: function, signatures=signatures)
+
     # the integer kernels are created separately, since they are not differentiable
-    kernels = create_unary_kernels(config=config, function=function)
-    kernels |= create_unary_kernels(config=config, function=function, dtypes=INT_DTYPES)
-    return kernels
+    return OverloadedKernels(create(FLOAT_DTYPES) | create(INT_DTYPES))
 
 
 class Concatenate(Module):
@@ -59,7 +61,7 @@ class Concatenate(Module):
         super().__init__(requires_grad=requires_grad)
         self._dim = int(dim)
         # runtime variables
-        self.kernels.factory = partial(_create_kernels, function=_create_function())
+        self.kernels.factory = functools.partial(_create_kernels, function=_create_function())
 
     @property
     def dim(self) -> int:

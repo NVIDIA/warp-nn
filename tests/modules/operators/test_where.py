@@ -40,7 +40,8 @@ def _sample(dtype, shape):
 
 @pytest.mark.parametrize("ndim", [1, 2, 3])
 # 7 elements per dimension: partial tiles, elements processed one by one; 8: four elements at a time
-@pytest.mark.parametrize("size", [7, 8], ids=["elements", "lanes"])
+# sizes per dimension that are not (7) and are (8) multiples of 4
+@pytest.mark.parametrize("size", [7, 8])
 @pytest.mark.parametrize("dtype", [wp.float16, wp.float32, wp.int32, wp.bool], ids=lambda dtype: dtype.__name__)
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 def test_forward(capsys, device, dtype, size, ndim):
@@ -62,6 +63,8 @@ def test_invalid_inputs(capsys):
     condition, values = wp.zeros((2, 2), dtype=wp.bool, device="cpu"), wp.zeros((2, 2), device="cpu")
     with pytest.raises(TypeError, match="Unsupported input"):
         module(values, values, values)  # non-Boolean condition
+    with pytest.raises(TypeError, match="as condition"):
+        module(values, condition, condition)  # non-Boolean condition, Boolean arrays to select from
     with pytest.raises(TypeError, match="same data type"):
         module(condition, values, wp.zeros((2, 2), dtype=wp.int32, device="cpu"))
     with pytest.raises(ValueError, match="same shape"):
