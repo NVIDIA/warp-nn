@@ -112,24 +112,23 @@ class _ElementwiseModule(Module):
                 raise ValueError(f"The input array is on device {input.device}, expected {device}")
         config = self.config.adapt(shape, device)
         kernel = self.kernels.select(config=config, key=(len(shape), dtype))
-        # cache output (with the view that the kernels store into)
+        # cache output
         output_dtype = signature[-1]
-        output, stored = self.cache.get((shape, output_dtype), lambda: self._allocate(shape, output_dtype))
-        # launch kernel
+        output = self.cache.get(
+            (shape, output_dtype),
+            lambda: wp.empty(shape, dtype=output_dtype, device=device, requires_grad=self.requires_grad),
+        )
+        # launch kernel (Boolean outputs are stored into their uint8 view)
         wp.launch_tiled(
             kernel,
             dim=resolve_dim(config=config, shape=shape, tiled=True),
             inputs=list(inputs),
-            outputs=[stored],
+            outputs=[output.view(wp.uint8) if output_dtype is wp.bool else output],
             device=device,
             block_dim=config.block_dim,
             record_tape=self._record_tape,
         )
         return output
-
-    def _allocate(self, shape: tuple[int, ...], dtype: type) -> tuple[wp.array, wp.array]:
-        output = wp.empty(shape, dtype=dtype, device=self.device, requires_grad=self.requires_grad)
-        return output, output.view(wp.uint8) if dtype is wp.bool else output
 
 
 class UnaryModule(_ElementwiseModule):

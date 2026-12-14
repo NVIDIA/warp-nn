@@ -190,7 +190,10 @@ def test_forward_other_dtype(capsys, device, ndim):
 def test_cached_output(capsys, cls):
     module = cls()
     inputs = [wp.array(_sample((4, 3), wp.float32, seed)) for seed in range(module._num_inputs)]
-    assert module(*inputs) is module(*inputs)
+    output = module(*inputs)
+    assert module(*inputs) is output
+    # only the output array is cached (not the view that the kernels store into)
+    assert module.cache.values() == [output]
 
 
 @pytest.mark.parametrize("cls", [Double, Subtract])
