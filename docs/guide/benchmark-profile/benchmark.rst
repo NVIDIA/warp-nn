@@ -66,6 +66,20 @@ Models
 module in isolation. Input preparation and output processing are excluded. Recurrent models process one time step from
 preallocated zero states (their output states are not fed back).
 
+Optimizers
+^^^^^^^^^^
+
+``perf.optimizers`` benchmarks the optimization step (``optimizer.step()``) of each optimizer on the parameters of
+representative models, from a small policy to a large MLP, and many small tensors. The gradients are fixed (random)
+and only the step is timed, including the gradient clipping (if any). The cost of a step depends on the parameters,
+not on a batch size: the reports have a single ``Step`` column per reference, and the benchmark
+names state the number of parameters.
+
+The PyTorch counterparts are the fused optimizers (``fused=True``) on CUDA devices, which clip the gradients with
+``torch.nn.utils.clip_grad_norm_``. In the eager mode, the |warp-nn| optimizers are used as by default: they capture
+their own CUDA graph on the first step and replay it. With ``--cuda-graph``, their kernels are captured in the
+benchmark's graph instead (``disable_graph=True``), and the PyTorch optimizers are capturable (``capturable=True``).
+
 Execution modes
 ---------------
 

@@ -12,11 +12,13 @@
   from them (with the ONNX reference implementation, once per input shape), e.g. the runtime target shape of a
   `Reshape` or `Expand`, or the indices of a `Gather` (`x[:, x.shape[1] - 1]`)
 - Fold the ONNX nodes whose inputs are all constants at load time, instead of rejecting them
+- Add the `weight_decay` and `decoupled_weight_decay` arguments to the `Adam` optimizer, and the `AdamW` optimizer
 
 ### Changed
 - Update the minimum required Warp version to 1.19.0
 
 ### Fixed
+- Fix the precision of the `Adam` optimizer's bias corrections for `betas` close to 1
 - Fix the tiled kernels launching no thread (zero) or raising (negative) for a non-positive configured `block_dim` with
   Warp versions before 1.18: a non-positive `block_dim` is now the default one (256)
 

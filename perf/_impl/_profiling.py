@@ -26,7 +26,8 @@ zone), so that their device and host activity can be inspected in the profiler:
 
 The range names are fully qualified (rather than relative to their parent range), so that the profilers' summaries,
 which aggregate the ranges by name (e.g. ``nsys stats --report nvtx_sum``), give the statistics of each spec, batch
-size, implementation and pass (or layer).
+size, implementation and pass (or layer). The passes and the batch size are named after the labels of the benchmark
+(see :py:class:`_specs.Labels`): e.g. ``<spec> / <impl> / step`` for the optimizers, which have a single size.
 """
 
 from __future__ import annotations
@@ -46,9 +47,9 @@ import torch
 import numpy as np
 import warp as wp
 
-from ._benchmark import PASSES, SLOW_BUILD_TIME, TORCH, Result, describe_error, make_synchronize, warm_up_device
+from ._benchmark import SLOW_BUILD_TIME, TORCH, Result, describe_error, make_synchronize, warm_up_device
 from ._runners import Runner, build_torch_runner, build_warp_runner
-from ._specs import ModuleSpec
+from ._specs import PASSES, Labels, ModuleSpec
 
 
 class Profiler(abc.ABC):
@@ -432,15 +433,17 @@ def annotate_layers(module: Any, profiler: Profiler, *, prefix: str = "") -> con
     return contextlib.nullcontext()
 
 
-def spec_label(spec: ModuleSpec, batch_size: int) -> str:
+def spec_label(spec: ModuleSpec, batch_size: int, *, sized: bool = True) -> str:
     """Name of the range of a spec and batch size (prefix of the names of its nested ranges).
 
     :param spec: The module specification.
     :param batch_size: The batch size.
+    :param sized: Whether the benchmark has a size axis (see :py:attr:`_specs.Labels.size`). If not, the name has no
+        batch size.
 
-    :return: The range name, e.g. ``Linear [4096]``.
+    :return: The range name, e.g. ``Linear [4096]``, or ``Linear`` if not sized.
     """
-    return f"{spec.name} [{batch_size}]"
+    return f"{spec.name} [{batch_size}]" if sized else spec.name
 
 
 def run_profile(
@@ -456,6 +459,7 @@ def run_profile(
     pytorch: bool = True,
     layers: bool = True,
     passes: Sequence[str] = PASSES,
+    labels: Labels | None = None,
 ) -> Result:
     """Profile the passes of a module (or model), for a batch size, and of its PyTorch counterpart (optional).
 
@@ -479,6 +483,8 @@ def run_profile(
     :param passes: The profiled passes (``forward`` and/or ``backward``), which are profiled in that order. The
         backward pass of a module that is not differentiable is not profiled: if it is the only selected pass,
         nothing is built nor profiled (the result only has a note).
+    :param labels: The labels of the benchmark (see :py:class:`_specs.Labels`): only the labeled passes are profiled,
+        and the labels name the pass ranges and the pass errors, and whether the range names have the batch size. Defaults to the labels of the modules benchmark.
 
     :return: The result, with the errors (by implementation, when building it, or by implementation and pass) but
         without timings.
@@ -490,7 +496,12 @@ def run_profile(
     if not passes or not set(passes) <= set(PASSES):
         raise ValueError(f"The profiled passes must be some of {', '.join(PASSES)} (got {', '.join(passes) or 'none'})")
     result = Result(category=spec.category, module=spec.name, batch_size=batch_size, differentiable=spec.differentiable)
-    selected = [pass_ for pass_ in PASSES if pass_ in passes]
+    labels = labels or Labels()
+    # only the labeled passes are profiled
+    selected = [pass_ for pass_ in PASSES if pass_ in passes and pass_ in labels.passes]
+    if not selected:
+        result.notes.append(f"no labeled pass to profile (labeled: {', '.join(labels.passes)})")
+        return result
     if not spec.differentiable and selected == ["backward"]:
         result.notes.append("not differentiable: there is no backward pass to profile")
         return result
@@ -514,10 +525,11 @@ def run_profile(
     if time.perf_counter() - start > SLOW_BUILD_TIME:
         warm_up_device(device, SLOW_BUILD_TIME)
     synchronize = make_synchronize(device)
-    label = spec_label(spec, batch_size)
+    label = spec_label(spec, batch_size, sized=labels.size is not None)
     with profiler.capture(), profiler.range(label):
         # the implementations of a pass are profiled one after the other, so that they are next to each other
         for pass_ in selected:
+            pass_label = labels.passes.get(pass_, pass_)
             for name, runner in runners.items():
                 fn = getattr(runner, pass_)
                 if fn is None:  # not differentiable
@@ -530,9 +542,9 @@ def run_profile(
                     synchronize()
                     with annotations:
                         for _ in range(iterations):
-                            with profiler.range(f"{label} / {name} / {pass_}"):
+                            with profiler.range(f"{label} / {name} / {pass_label}"):
                                 fn()
                                 synchronize()
                 except Exception as e:
-                    result.errors[f"{name} ({pass_})"] = describe_error(e)
+                    result.errors[f"{name} ({pass_label})"] = describe_error(e)
     return result

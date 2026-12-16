@@ -56,6 +56,32 @@ def test_input_spec_sample():
     assert array.shape == (2, 3) and array.dtype == np.int32
 
 
+@pytest.mark.parametrize(
+    "cuda_graph",
+    [False, pytest.param(True, marks=pytest.mark.skipif(not wp.is_cuda_available(), reason="requires CUDA"))],
+)
+def test_graph_aware_factories_take_the_execution_mode(cuda_graph):
+    calls = []
+
+    def factory(module):
+        def make(*args, **kwargs):
+            calls.append(kwargs)
+            return module
+
+        return make
+
+    relu = _SPECS["ReLU"]
+    spec = dataclasses.replace(relu, warp=factory(nn.ReLU()), torch=factory(torch.nn.ReLU()), graph_aware=True)
+    arrays = spec.sample_inputs(2, np.random.default_rng(0))
+    build_torch_runner(spec, arrays, device=DEVICE, cuda_graph=cuda_graph)
+    build_warp_runner(spec, nn, arrays, device=DEVICE, cuda_graph=cuda_graph)
+    assert calls == [{"cuda_graph": cuda_graph}] * 2
+    # the other factories do not take it
+    calls.clear()
+    build_torch_runner(dataclasses.replace(spec, graph_aware=False), arrays, device=DEVICE, cuda_graph=False)
+    assert calls == [{}]
+
+
 def test_specs():
     names = [spec.name for spec in SPECS]
     assert len(names) == len(set(names))

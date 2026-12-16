@@ -39,7 +39,7 @@ from ._cli import BENCHMARK, ParseArgs, benchmark_name, select_specs, spec_categ
 from ._environment import REPOSITORY, collect_metadata
 from ._profiling import PROFILERS, TracyProfiler, run_profile
 from ._report import FORMATS
-from ._specs import ModuleSpec
+from ._specs import Labels, ModuleSpec
 from ._timing import TimingConfig
 
 
@@ -63,6 +63,7 @@ def main(
     output_name: str,
     parse_args: ParseArgs,
     fail_on_errors: bool = False,
+    labels: Labels | None = None,
 ) -> int:
     """Run an entry point (command line interface): benchmark the specifications and write the reports, or profile them.
 
@@ -77,6 +78,9 @@ def main(
     :param fail_on_errors: Whether errors result in a nonzero exit status, after writing the reports (if any). Errors
         of the baseline implementation only (e.g. a module that it does not have yet) are reported but do not fail,
         unless PyTorch is not benchmarked (the baseline is then the only reference).
+    :param labels: The labels of the entry point (display names of its passes, size axis and items), or None for the
+        default ones (forward and backward passes, batch size, modules). Only the labeled passes are reported and
+        profiled.
 
     :return: The exit status.
     """
@@ -84,7 +88,14 @@ def main(
     # silence Warp's initialization and module loading messages, which would be mixed with the reports on stdout
     wp.config.log_level = wp.LOG_WARNING
     try:
-        return _run(argv, specs, output_name=output_name, parse_args=parse_args, fail_on_errors=fail_on_errors)
+        return _run(
+            argv,
+            specs,
+            output_name=output_name,
+            parse_args=parse_args,
+            fail_on_errors=fail_on_errors,
+            labels=labels or Labels(),
+        )
     finally:
         wp.config.log_level, torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32 = previous
 
@@ -96,8 +107,9 @@ def _run(
     output_name: str,
     parse_args: ParseArgs,
     fail_on_errors: bool,
+    labels: Labels,
 ) -> int:
-    args = parse_args(argv, output_name=output_name, specs=specs)
+    args = parse_args(argv, output_name=output_name, specs=specs, labels=labels)
     if REPOSITORY not in pathlib.Path(warp_nn.__file__).resolve().parents:
         _log(f"Warning: the benchmarked warp-nn ({warp_nn.__file__}) is not the one of this repository ({REPOSITORY})")
     # categories in the order of the specifications (the order of the report sections)
@@ -152,6 +164,7 @@ def _run(
                 instance_sets=args.instance_sets,
                 randomize_placement=args.robust,
                 pytorch=not args.no_pytorch,
+                passes=list(labels.passes),
             )
         else:
             # the profiling session ends before the baseline is unloaded
@@ -174,17 +187,23 @@ def _run(
                 pytorch=not args.no_pytorch,
                 layers=not args.no_layer_ranges,
                 passes=args.passes,
+                labels=labels,
             )
         warm_up_device(args.device, args.device_warmup)
-        results = _run_specs(specs, args.batch_sizes, run)
+        results = _run_specs(specs, args.batch_sizes, run, sized=labels.size is not None)
         if not benchmark:
-            _log(f"Profiled {len(specs)} {benchmark_name(output_name)} x {len(args.batch_sizes)} batch sizes")
+            sizes = f" x {len(args.batch_sizes)} sizes ({labels.size})" if labels.size is not None else ""
+            _log(f"Profiled {len(specs)} {benchmark_name(output_name)}{sizes}")
             return _exit_status(results, pytorch=not args.no_pytorch, fail_on_errors=fail_on_errors)
         date = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
         metadata = collect_metadata(args, date=date, baseline_commit=baseline_commit)
         metadata["title"] = f"warp-nn {benchmark_name(output_name)} benchmark"
         # order of the report sections (the categories of the specifications, not only of the benchmarked ones)
         metadata["category_order"] = list(categories)
+        # display names of the passes, size axis and items in the reports
+        metadata["pass_labels"] = dict(labels.passes)
+        metadata["size_label"] = labels.size
+        metadata["item_label"] = labels.item
     for name in args.format:
         extension, formatter = FORMATS[name]
         report = formatter(results, metadata)
@@ -202,7 +221,11 @@ def _run(
 
 
 def _run_specs(
-    specs: Sequence[ModuleSpec], batch_sizes: Sequence[int], run: Callable[[ModuleSpec, int], Result]
+    specs: Sequence[ModuleSpec],
+    batch_sizes: Sequence[int],
+    run: Callable[[ModuleSpec, int], Result],
+    *,
+    sized: bool = True,
 ) -> list[Result]:
     # run (benchmark or profile) each specification for each batch size, logging the progress, notes and errors
     results: list[Result] = []
@@ -210,7 +233,8 @@ def _run_specs(
     for spec in specs:
         for batch_size in batch_sizes:
             elapsed = time.perf_counter() - start
-            _log(f"[{len(results) + 1:>4}/{total}] {elapsed:7.1f} s  {spec.category}: {spec.name} ({batch_size})")
+            size = f" ({batch_size})" if sized else ""
+            _log(f"[{len(results) + 1:>4}/{total}] {elapsed:7.1f} s  {spec.category}: {spec.name}{size}")
             try:
                 result = run(spec, batch_size)
             except Exception as e:  # unexpected failure: report it and keep running the other specifications

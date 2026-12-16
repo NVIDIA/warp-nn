@@ -13,7 +13,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Reports (Markdown, JSON, CSV and HTML) of the benchmark results."""
+"""Reports (Markdown, JSON, CSV and HTML) of the benchmark results.
+
+The passes, the size axis and the benchmarked items are named after the labels of the benchmark (see
+:py:class:`_specs.Labels`), given by the ``pass_labels``, ``size_label`` and ``item_label`` keys of the metadata. The
+reports of older versions (without these keys) are named as the modules benchmark (forward and backward passes, batch
+size).
+"""
 
 from __future__ import annotations
 
@@ -26,7 +32,8 @@ import io
 import itertools
 import json
 
-from ._benchmark import BASELINE, CURRENT, PASSES, REFERENCES, TORCH, Result
+from ._benchmark import BASELINE, CURRENT, REFERENCES, TORCH, Result
+from ._specs import Labels
 
 
 NOT_DIFFERENTIABLE = "—"
@@ -58,12 +65,42 @@ def _pytorch_benchmarked(metadata: dict[str, Any]) -> bool:
     return bool(metadata.get("pytorch", True))  # reports of older versions (without the key) always benchmarked it
 
 
+def _capitalize(text: str) -> str:
+    # upper-case the first letter only, keeping the others (e.g. "SGD", "AdamW"), unlike str.capitalize
+    return text[:1].upper() + text[1:]
+
+
+def _pass_labels(metadata: dict[str, Any]) -> dict[str, str]:
+    # display name of each reported pass, by internal pass name, in order
+    return dict(metadata.get("pass_labels") or Labels().passes)
+
+
+def _size_label(metadata: dict[str, Any]) -> str | None:
+    # display name of the size axis, or None if the benchmark has a single size (not reported)
+    return metadata.get("size_label", Labels().size)
+
+
+def _item_label(metadata: dict[str, Any]) -> str:
+    return metadata.get("item_label") or Labels().item
+
+
+def _location(name: str, batch_size: int, metadata: dict[str, Any]) -> str:
+    # benchmarked item and size of an error or note, e.g. "Linear (batch size 1)"
+    size = _size_label(metadata)
+    return name if size is None else f"{name} ({size} {batch_size})"
+
+
 def _columns(metadata: dict[str, Any]) -> list[tuple[str, str, str]]:
     # (pass, reference implementation, header) of each speedup column (without the references not benchmarked)
     labels = _labels(metadata)
     benchmarked = {TORCH: _pytorch_benchmarked(metadata), BASELINE: bool(metadata.get("baseline_ref"))}
     references = [ref for ref in REFERENCES if benchmarked[ref]]
-    return [(pass_, ref, f"{pass_.capitalize()} vs {labels[ref]}") for ref in references for pass_ in PASSES]
+    passes = _pass_labels(metadata)
+    return [
+        (pass_, ref, f"{_capitalize(pass_label)} vs {labels[ref]}")
+        for ref in references
+        for pass_, pass_label in passes.items()
+    ]
 
 
 def _confidence(metadata: dict[str, Any]) -> str:
@@ -88,7 +125,7 @@ def make_cell(result: Result, pass_: str, reference: str, metadata: dict[str, An
     """Create the speedup cell of the current implementation against a reference implementation.
 
     :param result: The benchmark result.
-    :param pass_: The pass (``"forward"`` or ``"backward"``).
+    :param pass_: The (internal) pass name (``"forward"`` or ``"backward"``).
     :param reference: The reference implementation.
     :param metadata: The report metadata.
 
@@ -160,22 +197,32 @@ def _metadata_lines(metadata: dict[str, Any]) -> list[tuple[str, str]]:
 
 def _legend(metadata: dict[str, Any]) -> str:
     min_effect = 100 * metadata.get("min_effect", 0.02)
-    return (
+    legend = (
         "Speedup of warp-nn (current) = reference time / warp-nn time, where the reference (PyTorch or the "
         f"baseline warp-nn implementation) is 1x: > 1x means that warp-nn is faster. `{NOT_SIGNIFICANT}`: no "
         f"significant difference ({_confidence(metadata)} confidence interval includes 1x, the difference is "
         f"below {min_effect:g}%, or the instance sets disagree). `{NOT_AVAILABLE}`: not "
-        f"available (see errors). `{NOT_DIFFERENTIABLE}`: not differentiable."
+        "available (see errors)."
     )
+    if "backward" in _pass_labels(metadata):
+        legend += f" `{NOT_DIFFERENTIABLE}`: not differentiable."
+    return legend
 
 
-def _notes(results: Iterable[Result]) -> list[tuple[str, int, str]]:
-    return [(result.module, result.batch_size, note) for result in results for note in result.notes]
-
-
-def _errors(results: Iterable[Result]) -> list[tuple[str, int, str, str]]:
+def _notes(results: Iterable[Result], metadata: dict[str, Any]) -> list[tuple[str, str]]:
+    # (location, note) of each note (see _location)
     return [
-        (result.module, result.batch_size, key, error) for result in results for key, error in result.errors.items()
+        (_location(result.module, result.batch_size, metadata), note) for result in results for note in result.notes
+    ]
+
+
+def _errors(results: Iterable[Result], metadata: dict[str, Any]) -> list[tuple[str, str, str]]:
+    # (location, key, error) of each error (see _location), with the display names of the passes (e.g. a timing error)
+    passes = _pass_labels(metadata)
+    return [
+        (_location(result.module, result.batch_size, metadata), passes.get(key, key), error)
+        for result in results
+        for key, error in result.errors.items()
     ]
 
 
@@ -193,6 +240,7 @@ def to_markdown(results: list[Result], metadata: dict[str, Any]) -> str:
     :return: The Markdown report.
     """
     columns = _columns(metadata)
+    size = _size_label(metadata)
     lines = [f"# {metadata.get('title', 'warp-nn modules benchmark')}", ""]
     lines += [f"- **{key}:** {value}" for key, value in _metadata_lines(metadata)]
     markers = (
@@ -201,28 +249,30 @@ def to_markdown(results: list[Result], metadata: dict[str, Any]) -> str:
     )
     lines += ["", f"{_legend(metadata)} {markers}", ""]
     for category, modules in _group(results, metadata):
-        lines += [f"## {category.capitalize()}", ""]
-        lines.append("| Module | Batch size | " + " | ".join(header for _, _, header in columns) + " |")
-        lines.append("|:---|---:|" + "---:|" * len(columns))
+        lines += [f"## {_capitalize(category)}", ""]
+        headers = [_capitalize(_item_label(metadata)), *([_capitalize(size)] if size else [])]
+        headers += [header for _, _, header in columns]
+        lines.append("| " + " | ".join(headers) + " |")
+        lines.append("|:---|" + "---:|" * (len(headers) - 1))
         for group in modules:
             for i, result in enumerate(group):
-                cells = [_markdown_cell(make_cell(result, pass_, ref, metadata)) for pass_, ref, _ in columns]
-                name = f"**{result.module}**" if i == 0 else ""
-                lines.append(f"| {name} | {result.batch_size} | " + " | ".join(cells) + " |")
+                cells = [f"**{result.module}**" if i == 0 else "", *([str(result.batch_size)] if size else [])]
+                cells += [_markdown_cell(make_cell(result, pass_, ref, metadata)) for pass_, ref, _ in columns]
+                lines.append("| " + " | ".join(cells) + " |")
         lines.append("")
-    errors = _errors(results)
+    errors = _errors(results, metadata)
     if errors:
         lines += ["## Errors", ""]
         lines += [
             # backticks would end the inline code span
-            f"- {module} (batch size {batch_size}), {key}: `{error.replace('`', chr(39))}`"
-            for module, batch_size, key, error in errors
+            f"- {location}, {key}: `{error.replace('`', chr(39))}`"
+            for location, key, error in errors
         ]
         lines.append("")
-    notes = _notes(results)
+    notes = _notes(results, metadata)
     if notes:
         lines += ["## Notes", ""]
-        lines += [f"- {module} (batch size {batch_size}): {note}" for module, batch_size, note in notes]
+        lines += [f"- {location}: {note}" for location, note in notes]
         lines.append("")
     return "\n".join(lines)
 
@@ -269,13 +319,17 @@ def to_json(results: list[Result], metadata: dict[str, Any]) -> str:
 def to_csv(results: list[Result], metadata: dict[str, Any]) -> str:
     """Format the benchmark results as CSV, with one row per module, batch size and pass.
 
+    The ``pass`` column has the display names of the passes, and the ``batch_size`` column is omitted if the benchmark
+    has a single size (see :py:class:`_specs.Labels`).
+
     :param results: The benchmark results.
     :param metadata: The report metadata.
 
     :return: The CSV report.
     """
     names = (CURRENT, *REFERENCES)
-    fields = ["category", "module", "batch_size", "pass"]
+    sized = _size_label(metadata) is not None
+    fields = ["category", "module", *(["batch_size"] if sized else []), "pass"]
     for name in names:
         fields += [f"{name}_median_us", f"{name}_q1_us", f"{name}_q3_us", f"{name}_samples", f"{name}_iterations"]
     for reference in REFERENCES:
@@ -286,11 +340,13 @@ def to_csv(results: list[Result], metadata: dict[str, Any]) -> str:
     writer = csv.DictWriter(buffer, fieldnames=fields, lineterminator="\n")
     writer.writeheader()
     for result in results:
-        for pass_ in PASSES:
+        for pass_, label in _pass_labels(metadata).items():
             if pass_ == "backward" and not result.differentiable:
                 continue
-            row = {"category": result.category, "module": result.module, "batch_size": result.batch_size}
-            row["pass"] = pass_
+            row = {"category": result.category, "module": result.module}
+            if sized:
+                row["batch_size"] = result.batch_size
+            row["pass"] = label
             for name, summary in result.timings.get(pass_, {}).items():
                 row[f"{name}_median_us"] = f"{1e6 * summary.median:.4f}"
                 row[f"{name}_q1_us"] = f"{1e6 * summary.q1:.4f}"
@@ -341,6 +397,7 @@ def to_html(results: list[Result], metadata: dict[str, Any]) -> str:
         return html.escape(str(value))
 
     columns = _columns(metadata)
+    size = _size_label(metadata)
     parts = [
         "<!DOCTYPE html>",
         '<html lang="en">',
@@ -356,10 +413,12 @@ def to_html(results: list[Result], metadata: dict[str, Any]) -> str:
     parts += ["</table>", f'<p class="legend">{escape(_legend(metadata)).replace("`", "")}</p>']
     for category, modules in _group(results, metadata):
         parts += [
-            f"<h2>{escape(category.capitalize())}</h2>",
+            f"<h2>{_capitalize(escape(category))}</h2>",
             "<table>",
-            "<thead><tr><th>Module</th><th>Batch size</th>",
+            f"<thead><tr><th>{_capitalize(escape(_item_label(metadata)))}</th>",
         ]
+        if size:
+            parts.append(f"<th>{_capitalize(escape(size))}</th>")
         parts += [f"<th>{escape(header)}</th>" for _, _, header in columns]
         parts += ["</tr></thead>", "<tbody>"]
         for group in modules:
@@ -367,26 +426,25 @@ def to_html(results: list[Result], metadata: dict[str, Any]) -> str:
                 row = "<tr>"
                 if i == 0:
                     row += f'<td class="module" rowspan="{len(group)}">{escape(result.module)}</td>'
-                row += f'<td class="num">{result.batch_size}</td>'
+                if size:
+                    row += f'<td class="num">{result.batch_size}</td>'
                 for pass_, ref, _ in columns:
                     cell = make_cell(result, pass_, ref, metadata)
                     row += f'<td class="num {cell.state}" title="{escape(cell.details)}">{escape(cell.text)}</td>'
                 parts.append(row + "</tr>")
         parts += ["</tbody>", "</table>"]
-    errors = _errors(results)
+    errors = _errors(results, metadata)
     if errors:
         parts += ["<h2>Errors</h2>", "<ul>"]
         parts += [
-            f"<li>{escape(module)} (batch size {batch_size}), {escape(key)}: <code>{escape(error)}</code></li>"
-            for module, batch_size, key, error in errors
+            f"<li>{escape(location)}, {escape(key)}: <code>{escape(error)}</code></li>"
+            for location, key, error in errors
         ]
         parts.append("</ul>")
-    notes = _notes(results)
+    notes = _notes(results, metadata)
     if notes:
         parts += ["<h2>Notes</h2>", "<ul>"]
-        parts += [
-            f"<li>{escape(module)} (batch size {batch_size}): {escape(note)}</li>" for module, batch_size, note in notes
-        ]
+        parts += [f"<li>{escape(location)}: {escape(note)}</li>" for location, note in notes]
         parts.append("</ul>")
     parts += ["</body>", "</html>", ""]
     return "\n".join(parts)

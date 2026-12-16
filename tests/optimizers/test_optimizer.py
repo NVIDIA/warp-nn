@@ -113,6 +113,41 @@ def test_clip_by_total_norm_external_capture(capsys):
         utilities.check_arrays(expected, optimizer.gradients, flatten=True, atol=1e-5, msg=f"replay {i + 1}/2")
 
 
+# test-specific parameters
+@pytest.mark.parametrize("disable_graph", [True, False])
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("initial_max_norm", [0.5, None])
+def test_clip_by_total_norm_disabled(capsys, monkeypatch, device, disable_graph, initial_max_norm):
+    if not utilities.is_device_available(device):
+        pytest.skip(f"Device '{device}' is not available")
+
+    gradients = [utilities.sample_array(shape=shape) for shape in [(10, 20), (7,)]]
+    parameters = _create_parameters(gradients, device)
+    # SGD (lr: 1, no momentum): parameters -= (clipped) gradients
+    # clipping enabled (and applied once, which captures the clipping graph on CUDA), or disabled (the default)
+    optimizer = SGD(parameters, lr=1.0, max_norm=initial_max_norm, device=device, disable_graph=disable_graph)
+    if initial_max_norm is not None:
+        optimizer.clip_by_total_norm(initial_max_norm, disable_graph=disable_graph)
+
+    # disabling the clipping launches no kernel (nor captures/replays a graph), neither when clipping nor in the
+    # subsequent steps, and leaves the gradients unchanged
+    def fail():
+        raise AssertionError("the clipping kernels must not be launched")
+
+    monkeypatch.setattr(optimizer, "_launch_sum_squares", fail)
+    monkeypatch.setattr(optimizer, "_launch_clip_by_total_norm", fail)
+    _assign_gradients(parameters, gradients)
+    optimizer.clip_by_total_norm(None, disable_graph=disable_graph)
+    assert optimizer._graph_clip_by_total_norm is None
+    expected_gradients = [wp.array(gradient) for gradient in gradients]
+    utilities.check_arrays(expected_gradients, optimizer.gradients, flatten=True, atol=1e-6)
+
+    # nor do the subsequent steps clip the gradients
+    optimizer.step()
+    expected_parameters = [wp.array(-gradient) for gradient in gradients]
+    utilities.check_arrays(expected_parameters, parameters, flatten=True, atol=1e-6)
+
+
 @pytest.mark.parametrize("max_norm", [None, 1.0])
 @pytest.mark.parametrize("disable_graph", [True, False])
 @pytest.mark.parametrize("optimizer_class", [Adam, SGD])
@@ -127,7 +162,7 @@ def test_step_single_block_dim(capsys, optimizer_class, disable_graph, max_norm)
     # Note: it relies on Warp internals (`Module.execs`, keyed by (context, block_dim), and `Module.unload`)
     parameters = _create_parameters([utilities.sample_array(shape=(10, 20))], device)
     optimizer = optimizer_class(parameters, max_norm=max_norm, device=device, disable_graph=disable_graph)
-    kernels = [optimizer._kernel_increase_timestep, optimizer._kernel_step]
+    kernels = [optimizer._kernel_prepare, optimizer._kernel_step]
     if max_norm is not None:
         kernels += [optimizer._kernel_sum_squares, optimizer._kernel_clip_by_total_norm]
     modules = list({id(kernel.module): kernel.module for kernel in kernels}.values())

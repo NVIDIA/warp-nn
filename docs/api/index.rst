@@ -164,6 +164,7 @@ Optimizers
     :nosignatures:
 
     Adam
+    AdamW
     SGD
 
 Runtime

@@ -239,3 +239,72 @@ def test_formats():
     for extension, formatter in _report.FORMATS.values():
         assert extension.startswith(".")
         assert formatter(_results(), METADATA)
+
+
+# metadata of a benchmark with labels (see _specs.Labels): a single "step" pass, without a size axis
+LABELED_METADATA = {
+    **METADATA,
+    "pass_labels": {"forward": "step"},
+    "size_label": None,
+    "item_label": "optimizer",
+    "category_order": ["SGD", "AdamW"],
+}
+
+
+def _labeled_results() -> list[Result]:
+    sgd = Result("SGD", "SGD, tiny", 1, False)
+    sgd.timings = {"forward": {"current": _summary(10e-6), "torch": _summary(20e-6)}}
+    sgd.comparisons = {"forward": {"torch": _comparison(2.0)}}
+    sgd.errors = {"baseline": "AttributeError: <missing>"}
+    sgd.notes = ["a note"]
+    adamw = Result("AdamW", "AdamW, tiny", 1, False)
+    return [sgd, adamw]
+
+
+def test_to_markdown_with_labels():
+    report = _report.to_markdown(_labeled_results(), LABELED_METADATA)
+    lines = report.splitlines()
+    # the labeled passes only, without the size column
+    assert "| Optimizer | Step vs PyTorch | Step vs develop |" in lines
+    assert "|:---|---:|---:|" in lines
+    assert "| **SGD, tiny** | 🟢 2.00x | n/a |" in lines
+    # the categories keep their case
+    assert "## SGD" in lines and "## AdamW" in lines
+    # errors and notes without size, and no "not differentiable" legend without a backward pass
+    assert "- SGD, tiny, baseline: `AttributeError: <missing>`" in lines
+    assert "- SGD, tiny: a note" in lines
+    assert "Batch size" not in report and "batch size" not in report and "not differentiable" not in report
+
+
+def test_to_csv_with_labels():
+    rows = list(csv.DictReader(io.StringIO(_report.to_csv(_labeled_results(), LABELED_METADATA))))
+    assert "batch_size" not in rows[0]
+    assert [(row["module"], row["pass"]) for row in rows] == [("SGD, tiny", "step"), ("AdamW, tiny", "step")]
+    assert float(rows[0]["speedup_vs_torch"]) == pytest.approx(2.0)
+
+
+def test_to_html_with_labels():
+    report = _report.to_html(_labeled_results(), LABELED_METADATA)
+    assert "<th>Optimizer</th>" in report and "<th>Step vs PyTorch</th>" in report
+    assert "<h2>AdamW</h2>" in report and "Batch size" not in report and "Backward" not in report
+    assert "<li>SGD, tiny, baseline: <code>AttributeError: &lt;missing&gt;</code></li>" in report
+    assert "<li>SGD, tiny: a note</li>" in report
+
+
+def test_labeled_size():
+    # a size axis with another name
+    metadata = {**METADATA, "size_label": "environments"}
+    report = _report.to_markdown(_results(), metadata)
+    assert "| Module | Environments | Forward vs PyTorch |" in report
+    assert "Linear (environments 1), baseline" in report
+
+
+def test_capitalize():
+    assert [_report._capitalize(text) for text in ("SGD", "AdamW", "layers", "")] == ["SGD", "AdamW", "Layers", ""]
+
+
+def test_errors_use_pass_labels():
+    # e.g. a timing error, keyed by the internal pass name
+    results = _labeled_results()
+    results[0].errors = {"forward": "RuntimeError: failure"}
+    assert "- SGD, tiny, step: `RuntimeError: failure`" in _report.to_markdown(results, LABELED_METADATA)

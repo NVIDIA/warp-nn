@@ -13,16 +13,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Specifications of the benchmarked modules and models (inputs, Warp-NN and PyTorch factories, call)."""
+"""Specifications of the benchmarked modules, models and optimizers (inputs, Warp-NN and PyTorch factories, call), and
+display names (labels) of the benchmarks' passes and size axis."""
 
 from __future__ import annotations
 
 from typing import Any, Callable
 
 import dataclasses
+from collections.abc import Mapping
 from types import ModuleType
 
 import numpy as np
+
+
+PASSES = ("forward", "backward")  # internal names of the passes, in their order (the attributes of the runners)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -60,6 +65,30 @@ class InputSpec:
         return rng.uniform(self.low, self.high, size=shape).astype(np.float32)
 
 
+@dataclasses.dataclass(frozen=True)
+class Labels:
+    """Display names of what a benchmark measures, in its reports, profiling ranges, logs and command line.
+
+    The internal names of the passes (``forward`` and ``backward``, the attributes of the runners) are kept in the
+    timings and comparisons (e.g. the JSON reports), so that the benchmark loop does not depend on the entry point.
+    """
+
+    passes: Mapping[str, str] = dataclasses.field(default_factory=lambda: {pass_: pass_ for pass_ in PASSES})
+    """Display name of each reported pass, by internal pass name (``forward`` and/or ``backward``), in order. The passes
+    that are not listed are neither reported nor profiled."""
+
+    size: str | None = "batch size"
+    """Display name of the size axis (the batch size of the inputs), or None if the benchmark has a single size
+    (not selectable nor reported)."""
+
+    item: str = "module"
+    """Display name of a benchmarked item (e.g. the header of the first column of the report tables)."""
+
+    def __post_init__(self) -> None:
+        if not self.passes or not set(self.passes) <= set(PASSES):
+            raise ValueError(f"The passes must be some of {', '.join(PASSES)} (got {', '.join(self.passes) or 'none'})")
+
+
 def _call(module: Any, *inputs: Any) -> Any:
     return module(*inputs)
 
@@ -88,6 +117,12 @@ class ModuleSpec:
 
     differentiable: bool = True
     """Whether the module is differentiable (i.e. whether its backward pass is benchmarked)."""
+
+    graph_aware: bool = False
+    """Whether the factories (:py:attr:`warp` and :py:attr:`torch`) take a ``cuda_graph`` keyword argument: whether the
+    passes are replayed from CUDA graphs captured by the benchmark (``--cuda-graph``), rather than run eagerly. E.g. an
+    implementation that captures its own CUDA graph by default (such as the Warp-NN optimizers) must not capture it
+    within the benchmark's capture, where it cannot be launched."""
 
     def sample_inputs(self, batch_size: int, rng: np.random.Generator) -> list[np.ndarray]:
         """Sample the inputs.

@@ -31,7 +31,7 @@ from perf import models, modules
 from perf._impl import _cli, _main, _profiling
 from perf._impl._benchmark import CURRENT, TORCH
 from perf._impl._runners import Runner, build_torch_runner, build_warp_runner
-from perf._impl._specs import InputSpec, ModuleSpec
+from perf._impl._specs import InputSpec, Labels, ModuleSpec
 from perf.specs.models import SPECS as MODEL_SPECS
 from perf.specs.models import MlpModel, TorchMlpModel, mlp_model_class
 from perf.specs.modules import SPECS as MODULE_SPECS
@@ -550,6 +550,36 @@ def test_run_profile_reports_pass_errors(monkeypatch):
     assert ranges.count("Tiny MLP [2] / current / forward") == 3
     assert ranges.count("Tiny MLP [2] / torch / backward") == 3
     profiler.tree()
+
+
+def test_run_profile_labels():
+    # the passes and the size are named after the labels of the benchmark (here, without a size axis)
+    labels = Labels(passes={"forward": "fwd", "backward": "bwd"}, size=None)
+    result, profiler = _profile(pytorch=False, layers=False, iterations=1, labels=labels)
+    assert not result.errors
+    assert profiler.tree() == [(0, "Tiny MLP"), (1, "Tiny MLP / current / fwd"), (1, "Tiny MLP / current / bwd")]
+
+
+def test_run_profile_labels_pass_errors(monkeypatch):
+    def fail():
+        raise RuntimeError("failure")
+
+    monkeypatch.setattr(_profiling, "build_warp_runner", lambda *args, **kwargs: Runner(fail, None, [], None))
+    result, _ = _profile(pytorch=False, labels=Labels(passes={"forward": "step"}, size=None))
+    assert result.errors == {"current (step)": "RuntimeError: failure"}
+
+
+def test_run_profile_only_labeled_passes():
+    # the passes that are not labeled are not profiled
+    _, profiler = _profile(pytorch=False, layers=False, iterations=1, labels=Labels(passes={"forward": "forward"}))
+    assert profiler.ranges() == ["Tiny MLP [2]", "Tiny MLP [2] / current / forward"]
+    result, profiler = _profile(passes=["backward"], labels=Labels(passes={"forward": "forward"}))
+    assert result.notes == ["no labeled pass to profile (labeled: forward)"] and not profiler.events
+
+
+def test_spec_label():
+    assert _profiling.spec_label(TINY_MLP, 4) == "Tiny MLP [4]"
+    assert _profiling.spec_label(TINY_MLP, 4, sized=False) == "Tiny MLP"
 
 
 def test_run_profile_rejects_non_positive_iterations():

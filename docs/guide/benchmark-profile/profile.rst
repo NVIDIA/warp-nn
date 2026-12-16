@@ -59,9 +59,10 @@ and writes no report: the timing, statistics and output options of ``benchmark``
     * - ``--profile-iterations``
       - Profiled iterations of each pass of each implementation (default: 10).
     * - ``--passes {forward,backward}``
-      - Profiled passes (default: both).
+      - Profiled passes (default: both) (not ``perf.optimizers``, whose single ``step`` pass is always profiled, in
+        ``<spec> / <impl> / step`` ranges).
     * - ``--no-layer-ranges``
-      - Do not annotate the submodule (layer) calls of the eager forward passes.
+      - Do not annotate the submodule (layer) calls of the eager forward passes (not ``perf.optimizers``).
     * - ``--tracy-python``
       - Record the Python function calls with Tracy, instead of the named zones.
 

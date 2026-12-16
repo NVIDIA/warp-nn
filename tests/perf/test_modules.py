@@ -39,6 +39,7 @@ from perf._impl._benchmark import (
     run_benchmark,
     warm_up_device,
 )
+from perf._impl._specs import Labels
 from perf._impl._timing import TimingConfig
 from perf.specs.modules import SPECS
 
@@ -109,6 +110,50 @@ def test_run_benchmark():
     for pass_ in ("forward", "backward"):
         assert set(result.timings[pass_]) == {"torch", CURRENT, BASELINE}
         assert set(result.comparisons[pass_]) == {"torch", BASELINE}
+
+
+def test_run_benchmark_selected_passes():
+    # e.g. the labeled passes of a benchmark (see _specs.Labels)
+    result = run_benchmark(
+        _SPECS["ReLU"],
+        2,
+        implementations={CURRENT: nn},
+        device=DEVICE,
+        cuda_graph=False,
+        timing=FAST_TIMING,
+        statistics=StatisticsConfig(),
+        passes=["forward"],
+    )
+    assert not result.errors
+    assert set(result.timings) == set(result.comparisons) == {"forward"}
+
+
+@pytest.mark.parametrize("passes", [{}, {"step": "step"}, {"forward": "step", "update": "update"}])
+def test_labels_reject_invalid_passes(passes):
+    with pytest.raises(ValueError, match="The passes must be some of forward, backward"):
+        Labels(passes=passes)
+
+
+def test_labels_defaults():
+    # the labels of the modules (and models) benchmark
+    labels = Labels()
+    assert (dict(labels.passes), labels.size, labels.item) == (
+        {"forward": "forward", "backward": "backward"},
+        "batch size",
+        "module",
+    )
+
+
+def test_parse_args_without_size_axis(capsys):
+    # the entry points without a size axis run each specification once, and do not accept --batch-sizes
+    labels = Labels(size=None)
+    args = _cli.parse_modules_args(["benchmark", "--device", DEVICE], output_name="modules", specs=SPECS, labels=labels)
+    assert args.batch_sizes == [1]
+    with pytest.raises(SystemExit):
+        _cli.parse_modules_args(
+            ["benchmark", "--batch-sizes", "2", "--device", DEVICE], output_name="modules", specs=SPECS, labels=labels
+        )
+    assert "unrecognized arguments: --batch-sizes" in capsys.readouterr().err
 
 
 def test_run_benchmark_without_pytorch():

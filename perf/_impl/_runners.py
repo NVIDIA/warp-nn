@@ -125,7 +125,7 @@ def build_torch_runner(spec: ModuleSpec, arrays: list[np.ndarray], *, device: st
 
     :return: The runner.
     """
-    module = spec.torch()
+    module = spec.torch(cuda_graph=cuda_graph) if spec.graph_aware else spec.torch()
     if isinstance(module, torch.nn.Module):
         module = module.to(device)
     inputs = [torch.tensor(array, device=device, requires_grad=spec.differentiable) for array in arrays]
@@ -167,7 +167,7 @@ def build_warp_runner(
 
     :return: The runner.
     """
-    module = spec.warp(nn).to(device)
+    module = (spec.warp(nn, cuda_graph=cuda_graph) if spec.graph_aware else spec.warp(nn)).to(device)
     inputs = [wp.array(array, device=device, requires_grad=spec.differentiable) for array in arrays]
 
     def forward():

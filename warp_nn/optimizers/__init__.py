@@ -13,6 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from warp_nn.optimizers.adam import Adam
+from warp_nn.optimizers.adam import Adam, AdamW
 from warp_nn.optimizers.optimizer import Optimizer
 from warp_nn.optimizers.sgd import SGD

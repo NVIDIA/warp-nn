@@ -19,6 +19,7 @@ import pytest
 
 import torch
 
+import numpy as np
 import warp as wp
 
 import warp_nn.nn as nn
@@ -129,3 +130,24 @@ def test_step(capsys, device, dtype, ndim, disable_graph, momentum, dampening, w
         utilities.check_arrays(warp_old_parameters, warp_new_parameters, test="not-equal", msg=msg)
         torch_old_parameters = torch_new_parameters
         warp_old_parameters = warp_new_parameters
+
+
+# test-specific parameters
+@pytest.mark.parametrize("momentum", [0.0, 0.5])
+@pytest.mark.parametrize("disable_graph", [True, False])
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_step_lr(capsys, device, disable_graph, momentum):
+    if not utilities.is_device_available(device):
+        pytest.skip(f"Device '{device}' is not available")
+
+    # the learning rate given to `step` is read (once per step) by the captured graph.
+    # With a constant gradient g, the velocity is g at the first step, and (momentum + 1) * g at the second one
+    gradient = np.full((10,), 2.0, dtype=np.float32)
+    parameter = wp.zeros(gradient.shape, dtype=wp.float32, device=device, requires_grad=True)
+    parameter.grad.assign(gradient)
+    optimizer = SGD([parameter], lr=1.0, momentum=momentum, device=device, disable_graph=disable_graph)
+    optimizer.step(lr=0.5)
+    utilities.check_arrays([wp.array(-0.5 * gradient)], [parameter], atol=1e-6, msg="step 1")
+    optimizer.step(lr=0.1)
+    expected = -0.5 * gradient - 0.1 * (momentum + 1.0) * gradient
+    utilities.check_arrays([wp.array(expected)], [parameter], atol=1e-6, msg="step 2")

@@ -5,6 +5,7 @@ Optimizers
     :hidden:
 
     Adam <optimizers/adam>
+    AdamW <optimizers/adamw>
     SGD <optimizers/sgd>
 
 Optimizers are algorithms that update the parameters of a model.
@@ -16,6 +17,7 @@ The following table lists the available optimizers:
     :nosignatures:
 
     Adam
+    AdamW
     SGD
 
 Base class

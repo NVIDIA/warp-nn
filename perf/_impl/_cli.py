@@ -18,15 +18,17 @@
 Each entry point has two commands: ``benchmark`` (time the implementations and write reports) and ``profile`` (run
 them under a profiler). Both commands share the selection, implementations (PyTorch and baseline comparisons) and
 execution options; the timing, statistics and output options are specific to ``benchmark``, and the profiling options
-to ``profile``, so that each command only accepts (and validates) the options that it uses. The modules and models
-entry points have their own description and selection options: ``--categories`` and ``--modules`` for the modules,
-``--models`` for the models.
+to ``profile``, so that each command only accepts (and validates) the options that it uses. The entry points have
+their own description and selection options: ``--categories`` and ``--modules`` for the modules, ``--models`` for the
+models, ``--categories`` and ``--optimizers`` for the optimizers. The labels of an entry point (see
+:py:class:`_specs.Labels`) remove the options that do not apply: ``--batch-sizes`` without a size axis, ``--passes``
+with a single pass.
 
 Both parsers have the same signature (:py:class:`ParseArgs`) and return the same attributes for a command, so that
 the loop (``_main``) does not depend on the entry point: ``command`` (:py:data:`BENCHMARK` or :py:data:`PROFILE`),
 ``patterns`` (name patterns), ``categories`` (None to select all of them), ``baseline_ref``, ``no_baseline`` and
 ``no_pytorch``, in addition to the execution options and the options of the command (e.g. ``profiler``, the profiler
-name, and ``passes``, the profiled passes).
+name, and ``passes``, the (internal names of the) profiled passes). Without a size axis, ``batch_sizes`` is ``[1]``.
 """
 
 from __future__ import annotations
@@ -40,10 +42,9 @@ from collections.abc import Callable, Sequence
 
 import warp as wp
 
-from ._benchmark import PASSES
 from ._profiling import PROFILERS
 from ._report import FORMATS
-from ._specs import ModuleSpec
+from ._specs import Labels, ModuleSpec
 
 
 BENCHMARK = "benchmark"  # commands of the entry points
@@ -112,49 +113,87 @@ class ParseArgs(Protocol):
     """Command line parser of an entry point (e.g. :py:func:`parse_modules_args`)."""
 
     def __call__(
-        self, argv: list[str] | None, *, output_name: str, specs: Sequence[ModuleSpec]
+        self, argv: list[str] | None, *, output_name: str, specs: Sequence[ModuleSpec], labels: Labels | None = None
     ) -> argparse.Namespace: ...
 
 
 def parse_modules_args(
-    argv: list[str] | None = None, *, output_name: str, specs: Sequence[ModuleSpec]
+    argv: list[str] | None = None, *, output_name: str, specs: Sequence[ModuleSpec], labels: Labels | None = None
 ) -> argparse.Namespace:
     """Parse the command line arguments of the modules entry point (``benchmark`` or ``profile`` command).
 
     :param argv: The command line arguments (without the program name), or None to use ``sys.argv``.
     :param output_name: The name of the entry point, also the default base name of the report files.
     :param specs: The specifications of the modules (whose categories can be selected).
+    :param labels: The labels of the entry point, or None for the default ones (forward and backward passes, batch size).
 
     :return: The parsed arguments.
     """
+    labels = labels or Labels()
     categories = spec_categories(specs)
     return _parse(
         argv,
         output_name=output_name,
         description="the forward and backward passes of the Warp-NN modules (activations, layers and operators), "
         "their PyTorch counterparts and a baseline Warp-NN implementation.",
-        add_selection=lambda parser: _add_selection(parser, items="modules", example="Conv*", categories=categories),
+        add_selection=lambda parser: _add_selection(
+            parser, items="modules", example="Conv*", categories=categories, sized=labels.size is not None
+        ),
+        labels=labels,
     )
 
 
 def parse_models_args(
-    argv: list[str] | None = None, *, output_name: str, specs: Sequence[ModuleSpec]
+    argv: list[str] | None = None, *, output_name: str, specs: Sequence[ModuleSpec], labels: Labels | None = None
 ) -> argparse.Namespace:
     """Parse the command line arguments of the models entry point (``benchmark`` or ``profile`` command).
 
     :param argv: The command line arguments (without the program name), or None to use ``sys.argv``.
     :param output_name: The name of the entry point, also the default base name of the report files.
     :param specs: The specifications of the models (whose names are listed in the help).
+    :param labels: The labels of the entry point, or None for the default ones (forward and backward passes, batch size).
 
     :return: The parsed arguments.
     """
+    labels = labels or Labels()
     return _parse(
         argv,
         output_name=output_name,
         description="the inference of custom models in Warp-NN, matching PyTorch models and a baseline Warp-NN "
         "implementation.",
-        add_selection=lambda parser: _add_selection(parser, items="models", example="Newton*"),
+        add_selection=lambda parser: _add_selection(
+            parser, items="models", example="Newton*", sized=labels.size is not None
+        ),
         epilog=f"models: {', '.join(spec.name for spec in specs)}",
+        labels=labels,
+    )
+
+
+def parse_optimizers_args(
+    argv: list[str] | None = None, *, output_name: str, specs: Sequence[ModuleSpec], labels: Labels | None = None
+) -> argparse.Namespace:
+    """Parse the command line arguments of the optimizers entry point (``benchmark`` or ``profile`` command).
+
+    :param argv: The command line arguments (without the program name), or None to use ``sys.argv``.
+    :param output_name: The name of the entry point, also the default base name of the report files.
+    :param specs: The specifications of the optimizers (whose categories can be selected).
+    :param labels: The labels of the entry point (e.g. a single ``step`` pass, without a size axis), or None for the
+        default ones.
+
+    :return: The parsed arguments.
+    """
+    labels = labels or Labels()
+    categories = spec_categories(specs)
+    return _parse(
+        argv,
+        output_name=output_name,
+        description="the optimization steps of the Warp-NN optimizers on the parameters of representative models, "
+        "their PyTorch counterparts and a baseline Warp-NN implementation.",
+        add_selection=lambda parser: _add_selection(
+            parser, items="optimizers", example="Adam*", categories=categories, sized=labels.size is not None
+        ),
+        labels=labels,
+        layer_ranges=False,
     )
 
 
@@ -165,6 +204,8 @@ def _parse(
     description: str,
     add_selection: Callable[[argparse.ArgumentParser], None],
     epilog: str | None = None,
+    labels: Labels,
+    layer_ranges: bool = True,
 ) -> argparse.Namespace:
     # the description completes "Benchmark or profile ", "Benchmark " or "Profile "
     parser = argparse.ArgumentParser(
@@ -194,7 +235,7 @@ def _parse(
         _add_implementations(subparser)
         _add_execution(subparser)
     _add_benchmark(subparsers[BENCHMARK], output_name)
-    _add_profile(subparsers[PROFILE])
+    _add_profile(subparsers[PROFILE], labels=labels, layer_ranges=layer_ranges)
     args = parser.parse_args(argv)
     subparser = subparsers[args.command]
     _validate_shared(subparser, args)
@@ -203,7 +244,12 @@ def _parse(
 
 
 def _add_selection(
-    parser: argparse.ArgumentParser, *, items: str, example: str, categories: Sequence[str] | None = None
+    parser: argparse.ArgumentParser,
+    *,
+    items: str,
+    example: str,
+    categories: Sequence[str] | None = None,
+    sized: bool = True,
 ) -> None:
     item = items.removesuffix("s")
     group = parser.add_argument_group("selection")
@@ -218,7 +264,10 @@ def _add_selection(
         dest="patterns",
         help=f"{item} name patterns, e.g. '{example}' (default: all)",
     )
-    group.add_argument("--batch-sizes", nargs="+", type=int, default=list(BATCH_SIZES), help="batch sizes")
+    if sized:
+        group.add_argument("--batch-sizes", nargs="+", type=int, default=list(BATCH_SIZES), help="batch sizes")
+    else:  # a single size: each specification is run once
+        parser.set_defaults(batch_sizes=[1])
     group.add_argument("--list", action="store_true", help=f"list the selected {items} and exit")
 
 
@@ -272,31 +321,38 @@ def _add_benchmark(parser: argparse.ArgumentParser, output_name: str) -> None:
     group.add_argument("--output-name", default=output_name, help="base name of the report files")
 
 
-def _add_profile(parser: argparse.ArgumentParser) -> None:
+def _add_profile(parser: argparse.ArgumentParser, *, labels: Labels, layer_ranges: bool) -> None:
     group = parser.add_argument_group("profiling")
     group.add_argument("--profiler", choices=list(PROFILERS), default="nsys", help="profiler")
     group.add_argument(
         "--profile-iterations", type=int, default=10, help="profiled iterations of each pass of each implementation"
     )
-    group.add_argument(
-        "--passes",
-        nargs="+",
-        choices=PASSES,
-        default=list(PASSES),
-        # stated in the help, rather than appended by the formatter as a Python list
-        help=f"profiled passes (default: {' '.join(PASSES)})",
-    )
+    passes = list(labels.passes)
+    if len(passes) > 1:
+        group.add_argument(
+            "--passes",
+            nargs="+",
+            choices=passes,
+            default=passes,
+            # stated in the help, rather than appended by the formatter as a Python list
+            help=f"profiled passes (default: {' '.join(passes)})",
+        )
+    else:  # a single pass: always profiled
+        parser.set_defaults(passes=passes)
     group.add_argument(
         "--tracy-python",
         action="store_true",
         help="record the Python function calls with Tracy, instead of the named zones (which carb's Python profiling "
         "drops), with a large host overhead",
     )
-    group.add_argument(
-        "--no-layer-ranges",
-        action="store_true",
-        help="do not annotate the submodule (layer) calls of the eager forward passes (which add host overhead)",
-    )
+    if layer_ranges:
+        group.add_argument(
+            "--no-layer-ranges",
+            action="store_true",
+            help="do not annotate the submodule (layer) calls of the eager forward passes (which add host overhead)",
+        )
+    else:  # nothing to annotate (e.g. the optimizers have no submodules)
+        parser.set_defaults(no_layer_ranges=True)
 
 
 def _validate_shared(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:

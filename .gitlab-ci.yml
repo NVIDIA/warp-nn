@@ -225,17 +225,19 @@ coverage-report:
 # Benchmark stage
 # ========================================================================================
 
-# Benchmark the modules and the models (vs the baseline branch and/or vs PyTorch) and expose the reports (HTML,
-# Markdown, JSON and CSV) in the merge request (exposed artifact). Report only: it does not block merging.
-# It runs on a GPU runner. In merge requests, the checkboxes of the merge request description select the benchmarks and
-# their options (see .gitlab/merge_request_templates/Default.md, whose defaults are shown checked):
+# Benchmark the modules, the models and the optimizers (vs the baseline branch and/or vs PyTorch) and expose the
+# reports (HTML, Markdown, JSON and CSV) in the merge request (exposed artifact). Report only: it does not block
+# merging. It runs on a GPU runner. In merge requests, the checkboxes of the merge request description select the
+# benchmarks and their options (see .gitlab/merge_request_templates/Default.md, whose defaults are shown checked):
 #   - [x] Benchmark modules        -> run the modules benchmark (eager mode), regardless of the changed files
 #   - [ ] Benchmark models         -> run the (custom) models benchmark (eager mode), regardless of the changed files
+#   - [ ] Benchmark optimizers     -> run the optimizers benchmark (eager mode), regardless of the changed files
 #   - [x] Compare against baseline -> compare the benchmarks against the baseline branch
 #   - [ ] Compare against PyTorch  -> compare the benchmarks against PyTorch. With neither comparison checked, no
 #                                     benchmark job runs
 #   - [ ] Use robust mode          -> pass --robust to all the benchmarks (slower, randomized memory placement)
-#   - [ ] Use CUDA graphs          -> also run the CUDA graph mode of the checked benchmarks (modules, models)
+#   - [ ] Use CUDA graphs          -> also run the CUDA graph mode of the checked benchmarks (modules, models,
+#                                     optimizers)
 # The checkboxes are read when the pipeline is created: after editing the description, run a new pipeline.
 # GitLab only exposes the first 2700 characters of the description to the CI (the template lists the checkboxes first).
 # The rule regexes (RE2) and the grep patterns (ERE) below match the same "- [x] <label>" lines: keep them in sync.
@@ -282,10 +284,10 @@ coverage-report:
         export BENCHMARK_ARGS="${BENCHMARK_ARGS} --robust"
       fi
 
-# Comparisons of the modules and models benchmarks, against the baseline branch and against PyTorch: in merge requests,
-# each one is enabled by its checked "Compare against baseline" or "Compare against PyTorch" checkbox of the merge
-# request description (with neither checked, the benchmark jobs are not created: see the no-comparison rule). Other
-# pipelines (e.g. the manual ones of the main branches) compare against both
+# Comparisons of the modules, models and optimizers benchmarks, against the baseline branch and against PyTorch: in
+# merge requests, each one is enabled by its checked "Compare against baseline" or "Compare against PyTorch" checkbox
+# of the merge request description (with neither checked, the benchmark jobs are not created: see the no-comparison
+# rule). Other pipelines (e.g. the manual ones of the main branches) compare against both
 .benchmark-comparisons:
   before_script:
     - |
@@ -440,6 +442,60 @@ benchmark-models-cuda-graph:
       - benchmark-results-models-cuda-graph/models.md
       - benchmark-results-models-cuda-graph/models.json
       - benchmark-results-models-cuda-graph/models.csv
+
+# Optimizers (optimization step on the parameters of representative models) vs PyTorch (fused optimizers) and vs the
+# baseline branch
+.benchmark-optimizers:
+  extends: .benchmark-modules
+  before_script:
+    - nvidia-smi
+    - pip install --upgrade pip
+    - pip install -e .[tests]
+    - !reference [.benchmark-description-check, before_script]
+    - !reference [.benchmark-comparisons, before_script]
+    - !reference [.benchmark-robust-mode, before_script]
+  script:
+    - python -m perf.optimizers benchmark
+        --baseline-ref "${BENCHMARK_BASELINE_REF}"
+        --device cuda:0
+        --format markdown html json csv
+        --output-dir "${BENCHMARK_OUTPUT_DIR}"
+        ${BENCHMARK_ARGS}
+
+benchmark-optimizers-eager:
+  extends: .benchmark-optimizers
+  variables:
+    BENCHMARK_OUTPUT_DIR: benchmark-results-optimizers-eager
+  rules:
+    - !reference [.benchmark-rules, no-comparison]
+    # merge requests: opt-in ("Benchmark optimizers" checkbox), regardless of the changed files
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_DESCRIPTION =~ /(^|\n)[ \t]*[-*+][ \t]*\[[xX]\][ \t]+Benchmark optimizers[ \t]*(\r?\n|$)/'
+    - !reference [.benchmark-rules, manual-on-main-branches]
+  artifacts:
+    expose_as: "Optimizers benchmark - eager"
+    paths:
+      - benchmark-results-optimizers-eager/optimizers.html
+      - benchmark-results-optimizers-eager/optimizers.md
+      - benchmark-results-optimizers-eager/optimizers.json
+      - benchmark-results-optimizers-eager/optimizers.csv
+
+benchmark-optimizers-cuda-graph:
+  extends: .benchmark-optimizers
+  variables:
+    BENCHMARK_OUTPUT_DIR: benchmark-results-optimizers-cuda-graph
+    BENCHMARK_ARGS: "--cuda-graph"
+  rules:
+    - !reference [.benchmark-rules, no-comparison]
+    # merge requests: opt-in ("Benchmark optimizers" and "Use CUDA graphs" checkboxes), regardless of the changed files
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_DESCRIPTION =~ /(^|\n)[ \t]*[-*+][ \t]*\[[xX]\][ \t]+Benchmark optimizers[ \t]*(\r?\n|$)/ && $CI_MERGE_REQUEST_DESCRIPTION =~ /(^|\n)[ \t]*[-*+][ \t]*\[[xX]\][ \t]+Use CUDA graphs[ \t]*(\r?\n|$)/'
+    - !reference [.benchmark-rules, manual-on-main-branches]
+  artifacts:
+    expose_as: "Optimizers benchmark - CUDA graph"
+    paths:
+      - benchmark-results-optimizers-cuda-graph/optimizers.html
+      - benchmark-results-optimizers-cuda-graph/optimizers.md
+      - benchmark-results-optimizers-cuda-graph/optimizers.json
+      - benchmark-results-optimizers-cuda-graph/optimizers.csv
 
 # ========================================================================================
 # Deploy stage

@@ -57,7 +57,7 @@ must exist locally. If it does not, fetch it, or point to the remote branch:
     git fetch origin develop:develop
     # or, in each command: --baseline-ref origin/develop
 
-Run all the commands from the root of the repository. There are two entry points, according to what is measured:
+Run all the commands from the root of the repository. There are three entry points, according to what is measured:
 
 .. list-table::
     :header-rows: 1
@@ -70,6 +70,9 @@ Run all the commands from the root of the repository. There are two entry points
     * - ``python -m perf.models``
       - Complete custom models (e.g. actuator networks and locomotion policies), as they are deployed: forward
         (inference) pass only.
+    * - ``python -m perf.optimizers``
+      - The optimization step of each optimizer configuration (e.g. Adam with gradient clipping) on the parameters of
+        representative models: a single ``step`` pass, without batch sizes.
 
 Each entry point has two commands, according to what is done with the workloads:
 
@@ -93,6 +96,7 @@ Each entry point has two commands, according to what is done with the workloads:
     # list what can be benchmarked/profiled
     python -m perf.modules benchmark --list
     python -m perf.models benchmark --list
+    python -m perf.optimizers benchmark --list
 
     # all the options of a command
     python -m perf.modules benchmark --help
@@ -136,10 +140,13 @@ Both commands accept the following options. See :ref:`benchmark <benchmark-optio
         (``activations``, ``layers``, ``operators``) (``perf.modules`` only).
     * - ``--models``
       - Models to select, by name (e.g. ``"Newton*"``) (``perf.models`` only).
+    * - ``--optimizers``, ``--categories``
+      - Optimizers to select, by name (e.g. ``"Adam*"``) and by category (``SGD``, ``Adam``, ``AdamW``)
+        (``perf.optimizers`` only).
     * - ``--batch-sizes``
-      - Batch sizes (default: ``1 50 4096 8192 32768``).
+      - Batch sizes (default: ``1 50 4096 8192 32768``) (not ``perf.optimizers``).
     * - ``--list``
-      - List the selected modules/models and exit.
+      - List the selected modules/models/optimizers and exit.
     * - ``--baseline-ref``, ``--no-baseline``, ``--no-pytorch``
       - Implementations to run (see `Implementations`_).
     * - ``--device``

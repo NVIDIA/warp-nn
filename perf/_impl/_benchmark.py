@@ -25,6 +25,7 @@ import math
 import pathlib
 import time
 import zlib
+from collections.abc import Sequence
 from types import ModuleType
 import torch
 
@@ -32,11 +33,10 @@ import numpy as np
 import warp as wp
 
 from ._runners import Runner, build_torch_runner, build_warp_runner
-from ._specs import ModuleSpec
+from ._specs import PASSES, ModuleSpec
 from ._timing import Comparison, Measurement, Summary, TimingConfig, compare, measure, summarize
 
 
-PASSES = ("forward", "backward")
 CURRENT = "current"  # name of the benchmarked (current) warp-nn implementation
 TORCH = "torch"  # name of the PyTorch implementation (reference)
 BASELINE = "baseline"  # name of the baseline warp-nn implementation (reference)
@@ -216,6 +216,7 @@ def run_benchmark(
     instance_sets: int = 2,
     randomize_placement: bool = False,
     pytorch: bool = True,
+    passes: Sequence[str] = PASSES,
 ) -> Result:
     """Benchmark a module, for a batch size, against its PyTorch counterpart (optional) and the other warp-nn implementations.
 
@@ -239,6 +240,8 @@ def run_benchmark(
         (which should then be several) rather than biasing the comparisons systematically.
     :param pytorch: Whether to benchmark the PyTorch counterpart (reference). If false, the current implementation
         is only compared against the other warp-nn implementations (e.g. the baseline).
+    :param passes: The timed passes (``forward`` and/or ``backward``), e.g. the labeled passes of the benchmark (see
+        :py:class:`_specs.Labels`). The backward pass of a module that is not differentiable is not timed.
 
     :return: The benchmark result.
 
@@ -330,7 +333,7 @@ def run_benchmark(
         min_samples=math.ceil(timing.min_samples / len(instances)),
         max_time=timing.max_time / len(instances),
     )
-    for pass_ in PASSES:
+    for pass_ in (pass_ for pass_ in PASSES if pass_ in passes):
         sets = [
             {
                 name: fn
