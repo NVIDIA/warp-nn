@@ -16,22 +16,7 @@
 """Optimizers benchmarked by :py:mod:`perf.optimizers`: their configurations, the parameter layouts of the models
 they update, and their specifications (``SPECS``)."""
 
-from .specs import CONFIGS, LABELS, LAYOUTS, SPECS, OptimizerConfig, optimizer_spec, spec_name
-from .steps import Layout, TorchOptimizerStep, WarpOptimizerStep, mlp_shapes, optimizers_namespace, sample_values
+from .specs import CONFIGS, LAYOUTS, SPECS, mlp_shapes
 
 
-__all__ = [
-    "CONFIGS",
-    "LABELS",
-    "LAYOUTS",
-    "SPECS",
-    "OptimizerConfig",
-    "optimizer_spec",
-    "spec_name",
-    "Layout",
-    "TorchOptimizerStep",
-    "WarpOptimizerStep",
-    "mlp_shapes",
-    "optimizers_namespace",
-    "sample_values",
-]
+__all__ = ["CONFIGS", "LAYOUTS", "SPECS", "mlp_shapes"]

@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Baseline warp-nn implementation, exported from a git reference and imported side by side with the current one.
+"""Baseline Warp-NN implementation, exported from a git reference and imported side by side with the current one.
 
 The package is exported (``git archive``) under another name, and its absolute imports are rewritten accordingly,
 so that both implementations can be imported (and benchmarked interleaved) in the same process.
@@ -104,7 +104,7 @@ def export_package(
 def import_baseline(
     ref: str, *, repository: pathlib.Path, destination: pathlib.Path, package: str = PACKAGE, alias: str = ALIAS
 ) -> tuple[ModuleType, str]:
-    """Export the warp-nn package from a git reference under another name, and import its ``nn`` namespace.
+    """Export the warp-nn package from a git reference under another name, and import it.
 
     .. important::
 
@@ -117,7 +117,7 @@ def import_baseline(
     :param package: The package name (directory in the repository root).
     :param alias: The name of the exported package.
 
-    :return: The ``nn`` namespace of the baseline implementation, and the resolved commit hash.
+    :return: The (root) package of the baseline implementation, and the resolved commit hash.
 
     :raises RuntimeError: If the reference cannot be resolved, or the baseline package is already imported.
     """
@@ -128,7 +128,7 @@ def import_baseline(
     sys.path.insert(0, str(destination))
     importlib.invalidate_caches()
     try:
-        return importlib.import_module(f"{alias}.nn"), commit
+        return importlib.import_module(alias), commit
     except BaseException:
         unload_baseline(destination=destination, alias=alias)
         raise

@@ -16,6 +16,7 @@
 import pytest
 
 import argparse
+import dataclasses
 import json
 import re
 import types
@@ -24,10 +25,15 @@ import torch
 import numpy as np
 import warp as wp
 
+import warp_nn
 import warp_nn.nn as nn
 from perf import models
 from perf._impl import _cli, _main
-from perf.specs.models import (
+from perf._impl._benchmark import Result
+from perf._impl._specs import Implementation
+from perf.implementations import BASELINE, CURRENT, TORCH
+from perf.modules import BATCH_SIZES, BatchSizePlatform
+from perf.specifications.models import (
     SPECS,
     GruCellModel,
     LstmModel,
@@ -57,8 +63,15 @@ def _copy_torch_weights(warp_module: nn.Module, torch_module: torch.nn.Module) -
 
 def test_specs_are_unique_inference_only_models():
     assert len(_SPECS) == len(SPECS)
-    assert {spec.category for spec in SPECS} == {"models"}
-    assert all(not spec.differentiable for spec in SPECS)
+    assert all(not spec.differentiable and spec.passes == ("forward",) for spec in SPECS)
+
+
+def test_benchmark():
+    benchmark = models.benchmark()
+    assert (benchmark.name, benchmark.passes, benchmark.item) == ("models", ("forward",), "model")
+    assert list(benchmark.specs) == list(SPECS) and benchmark.fail_on_errors and benchmark.list_names
+    # each model is run for each batch size
+    assert isinstance(benchmark.platform, BatchSizePlatform)
 
 
 def _flatten(outputs) -> list:
@@ -73,7 +86,10 @@ def test_specs_match_torch(name):
     # random values for all the inputs (including the recurrent states, which the specs sample as zeros) so that the
     # call adapters' state layouts are checked too
     rng = np.random.default_rng(0)
-    arrays = [rng.standard_normal(array.shape).astype(np.float32) for array in spec.sample_inputs(3, rng)]
+    arrays = [
+        rng.standard_normal(array.shape).astype(np.float32)
+        for array in dataclasses.replace(spec, batch_size=3).sample_inputs(rng)
+    ]
 
     outputs = _flatten(spec.call(warp_module, *(wp.array(array, device=DEVICE) for array in arrays)))
     with torch.no_grad():
@@ -222,11 +238,14 @@ def test_model_classes_are_built_on_the_given_implementation():
 
 def test_main_against_baseline(tmp_path):
     # the baseline (here, the committed version of the repository) builds the models with its own modules
-    argv = ["--models", "H1*", "Newton GRU", "Newton LSTM", "--baseline-ref", "HEAD", "--no-pytorch", *FAST_ARGS]
+    argv = ["--select", "H1*", "Newton GRU", "Newton LSTM", "--baseline-ref", "HEAD", "--no-pytorch", *FAST_ARGS]
     assert models.main(["benchmark", *argv, "--format", "json", "--output-dir", str(tmp_path)]) == 0
     data = json.loads((tmp_path / "models.json").read_text())
     assert len(data["results"]) == 3
-    assert (data["metadata"]["baseline_ref"], data["metadata"]["pytorch"]) == ("HEAD", False)
+    metadata = data["metadata"]
+    assert metadata["implementations"] == [{"name": CURRENT, "label": "warp-nn"}, {"name": BASELINE, "label": "HEAD"}]
+    assert metadata["environment"]["warp-nn (baseline)"].startswith("HEAD (")
+    assert metadata["environment"]["PyTorch"] == "not benchmarked"
     for result in data["results"]:
         assert not result["errors"]
         assert set(result["comparisons"]["forward"]) == {"baseline"}
@@ -237,52 +256,56 @@ def test_main_fails_when_a_model_cannot_be_measured(monkeypatch, tmp_path, capsy
         raise RuntimeError("out of memory")
 
     monkeypatch.setattr(_main, "run_benchmark", fail)
-    argv = ["--models", "H1*", "--no-baseline", *FAST_ARGS, "--format", "json"]
+    argv = ["--select", "H1*", "--no-baseline", *FAST_ARGS, "--format", "json"]
     # the report is written before returning the failure status
     assert models.main(["benchmark", *argv, "--output-dir", str(tmp_path)]) == 1
     assert "RuntimeError: out of memory" in (tmp_path / "models.json").read_text()
     assert "RuntimeError: out of memory" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize(
-    "key, status", [("baseline", 0), ("baseline (other instance)", 0), ("current", 1), ("forward", 1)]
-)
-def test_main_ignores_baseline_only_errors(monkeypatch, tmp_path, key, status):
-    run_benchmark = _main.run_benchmark
-
-    def run(*args, **kwargs):
-        result = run_benchmark(*args, **kwargs)
-        result.errors[key] = "RuntimeError: failure"
-        return result
-
-    monkeypatch.setattr(_main, "run_benchmark", run)
-    argv = ["--models", "H1*", "--no-baseline", *FAST_ARGS, "--format", "json", "--output-dir", str(tmp_path)]
-    assert models.main(["benchmark", *argv]) == status
+_IMPLEMENTATIONS = {
+    CURRENT: Implementation(CURRENT, "warp-nn", handle=warp_nn),
+    TORCH: Implementation(TORCH, "PyTorch"),
+    BASELINE: Implementation(BASELINE, "develop", optional=True),
+}
 
 
-@pytest.mark.parametrize("key", ["baseline", "baseline (other instance)", "baseline-like", "current", "forward"])
+@pytest.mark.parametrize("key", ["baseline", "baseline (other instance)", "baseline (forward)", "baseline-like"])
 @pytest.mark.parametrize("pytorch", [True, False])
-def test_is_failure(key, pytorch):
+def test_exit_status_tolerates_optional_reference_errors(key, pytorch):
     # the baseline errors only fail when the baseline is the only reference (without PyTorch)
-    expected = key not in ("baseline", "baseline (other instance)") or not pytorch
-    assert _main._is_failure(key, pytorch=pytorch) is expected
+    names = [CURRENT, *([TORCH] if pytorch else []), BASELINE]
+    result = Result("H1 policy MLP", ("forward",), errors={key: "RuntimeError: failure"})
+    expected = int(key == "baseline-like" or not pytorch)
+    status = _main._exit_status([result], [_IMPLEMENTATIONS[name] for name in names], fail_on_errors=True)
+    assert status == expected
+
+
+@pytest.mark.parametrize("key", ["current", "current (forward)", "torch", "forward", "benchmark"])
+def test_exit_status_fails_on_other_errors(key):
+    result = Result("H1 policy MLP", ("forward",), errors={key: "RuntimeError: failure"})
+    implementations = list(_IMPLEMENTATIONS.values())
+    assert _main._exit_status([result], implementations, fail_on_errors=True) == 1
+    # unless the benchmark does not fail on errors, or there is none
+    assert _main._exit_status([result], implementations, fail_on_errors=False) == 0
+    assert _main._exit_status([Result("x", ("forward",))], implementations, fail_on_errors=True) == 0
 
 
 @pytest.mark.parametrize("command", [["benchmark"], ["profile"], ["profile", "--profiler", "tracy"]])
 def test_main_lists_models(capsys, command):
-    assert models.main([*command, "--list", "--models", "H1*", "newton gru*"]) == 0
-    # names only (the models have a single category)
+    assert models.main([*command, "--list", "--select", "H1*", "newton gru*"]) == 0
+    # names only
     assert capsys.readouterr().out.splitlines() == ["Newton GRU", "Newton GRU (stacked, Tanh head)", "H1 policy MLP"]
 
 
-def parse_args(argv: list[str]) -> argparse.Namespace:
-    """Parse the command line arguments of the models benchmark (``benchmark`` command)."""
-    return _cli.parse_models_args(["benchmark", *argv], output_name="models", specs=SPECS)
+def parse_args(argv: list[str], command: str = "benchmark") -> argparse.Namespace:
+    """Parse the command line arguments of the models benchmark (``benchmark`` command by default)."""
+    return _cli.parse_args([command, *argv], models.benchmark())
 
 
-def test_parse_models_args():
-    args = parse_args(["--models", "H1*", "--device", DEVICE])
-    assert args.patterns == ["H1*"] and args.categories is None
+def test_models_arguments():
+    args = parse_args(["--select", "H1*", "--device", DEVICE])
+    assert args.patterns == ["H1*"] and args.batch_sizes == list(BATCH_SIZES)
     # the same comparisons as the modules benchmark: baseline and PyTorch by default
     assert (args.baseline_ref, args.no_baseline, args.no_pytorch) == ("develop", False, False)
     assert args.output_name == "models"
@@ -291,14 +314,15 @@ def test_parse_models_args():
     assert parse_args(["--no-baseline", "--device", DEVICE]).no_baseline is True
 
 
-@pytest.mark.parametrize("option", [["--modules", "H1*"], ["--categories", "models"]])
-def test_parse_models_args_rejects_module_selection(option, capsys):
+def test_parse_models_profile_args_has_a_single_pass(capsys):
+    # only the inference (forward pass) is profiled
+    assert parse_args(["--device", DEVICE], command="profile").passes == ["forward"]
     with pytest.raises(SystemExit):
-        parse_args([*option, "--device", DEVICE])
-    assert f"unrecognized arguments: {option[0]}" in capsys.readouterr().err
+        parse_args(["--passes", "forward", "--device", DEVICE], command="profile")
+    assert "unrecognized arguments: --passes" in capsys.readouterr().err
 
 
-def test_parse_models_args_requires_a_reference(capsys):
+def test_models_arguments_require_a_reference(capsys):
     with pytest.raises(SystemExit):
         parse_args(["--no-baseline", "--no-pytorch", "--device", DEVICE])
     assert "--no-pytorch requires the baseline" in capsys.readouterr().err
@@ -311,11 +335,12 @@ def test_models_help(capsys, command, lead):
     with pytest.raises(SystemExit):
         models.main([command, "--help"])
     help_text = " ".join(capsys.readouterr().out.split())
-    assert "--models PATTERN" in help_text and f"{lead} of custom models" in help_text
-    assert "--baseline-ref" in help_text and "--no-pytorch" in help_text
-    assert "--modules" not in help_text and "--categories" not in help_text
+    assert "--select PATTERN" in help_text and f"{lead} of custom models" in help_text
+    # the references are only benchmarked (the current implementation is profiled alone)
+    references = command == "benchmark"
+    assert ("--baseline-ref" in help_text) is references and ("--no-pytorch" in help_text) is references
     # the available models
-    assert f"models: {', '.join(spec.name for spec in SPECS)}" in help_text
+    assert f"model names: {', '.join(spec.name for spec in SPECS)}" in help_text
 
 
 def test_models_commands_help(capsys):
@@ -323,4 +348,4 @@ def test_models_commands_help(capsys):
         models.main(["--help"])
     help_text = " ".join(capsys.readouterr().out.split())
     assert "{benchmark,profile}" in help_text and "Benchmark or profile the inference of custom models" in help_text
-    assert f"models: {', '.join(spec.name for spec in SPECS)}" in help_text
+    assert f"model names: {', '.join(spec.name for spec in SPECS)}" in help_text

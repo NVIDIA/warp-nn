@@ -8,9 +8,9 @@ The repository includes tools to measure and inspect the performance of |warp-nn
 * :ref:`Benchmarking <benchmark>` answers *"how fast is it?"*: it times the forward and backward passes of the
   |warp-nn| modules (or of complete models) and reports their speedups against PyTorch and against a previous
   |warp-nn| version, with statistical confidence.
-* :ref:`Profiling <profile>` answers *"where does the time go?"*: it runs the same workloads under
-  `NVIDIA Nsight Systems <https://developer.nvidia.com/nsight-systems>`_ or `Tracy <https://github.com/wolfpld/tracy>`_,
-  with named ranges for every pass, implementation and layer, to inspect them on a timeline.
+* :ref:`Profiling <profile>` answers *"where does the time go?"*: it runs the same workloads, with the current
+  implementation alone, under `NVIDIA Nsight Systems <https://developer.nvidia.com/nsight-systems>`_ or
+  `Tracy <https://github.com/wolfpld/tracy>`_, with named ranges for every pass, to inspect them on a timeline.
 
 Both tools share the same command line entry points and options to select the workloads, so a workload that stands
 out in a benchmark report can be profiled by replacing the ``benchmark`` command with ``profile`` (and dropping the
@@ -85,13 +85,13 @@ Each entry point has two commands, according to what is done with the workloads:
     * - ``benchmark``
       - Times the implementations and reports their speedups (see :ref:`benchmark`).
     * - ``profile``
-      - Runs the implementations under a profiler (``--profiler nsys``, the default, or ``--profiler tracy``), in
-        named ranges (see :ref:`profile`).
+      - Runs the current implementation alone under a profiler (``--profiler nsys``, the default, or
+        ``--profiler tracy``), in named ranges (see :ref:`profile`).
 
 .. code-block:: bash
 
-    python -m perf.modules benchmark --modules Linear      # benchmark the Linear module
-    python -m perf.modules profile --modules Linear        # profile it (under nsys profile)
+    python -m perf.modules benchmark --select Linear      # benchmark the Linear module
+    python -m perf.modules profile --select Linear        # profile it (under nsys profile)
 
     # list what can be benchmarked/profiled
     python -m perf.modules benchmark --list
@@ -105,7 +105,7 @@ Each entry point has two commands, according to what is done with the workloads:
 Implementations
 ---------------
 
-Every workload can be run with up to three implementations, side by side:
+Every workload is benchmarked with up to three implementations, side by side (profiling only runs ``current``):
 
 .. list-table::
     :header-rows: 1
@@ -121,6 +121,12 @@ Every workload can be run with up to three implementations, side by side:
       - |warp-nn| exported from a git reference (``develop`` by default, set it with ``--baseline-ref``).
         Disable it with ``--no-baseline``.
 
+To add a benchmark, or to compare other implementations, see ``perf/README.md``: the benchmark and profiling engine
+(``perf/_impl``) does not depend on |warp-nn|, Warp or PyTorch. The names of the implementations and of the passes key
+the errors of the reports (see :ref:`errors <benchmark-errors>`), so they must be non-blank, printable, without parentheses
+or surrounding whitespace, and other than ``benchmark``. The implementation names must also be unique and differ from
+the pass names.
+
 .. _shared-options:
 
 Shared options
@@ -135,26 +141,22 @@ Both commands accept the following options. See :ref:`benchmark <benchmark-optio
 
     * - Option
       - Description
-    * - ``--modules``, ``--categories``
-      - Modules to select, by name (case-insensitive shell-style patterns, e.g. ``"Conv*"``) and by category
-        (``activations``, ``layers``, ``operators``) (``perf.modules`` only).
-    * - ``--models``
-      - Models to select, by name (e.g. ``"Newton*"``) (``perf.models`` only).
-    * - ``--optimizers``, ``--categories``
-      - Optimizers to select, by name (e.g. ``"Adam*"``) and by category (``SGD``, ``Adam``, ``AdamW``)
-        (``perf.optimizers`` only).
+    * - ``--select``
+      - Modules, models or optimizers to select, by name (case-insensitive shell-style patterns, e.g. ``"Conv*"``,
+        ``"Newton*"`` or ``"Adam*"``) (default: all).
     * - ``--batch-sizes``
       - Batch sizes (default: ``1 50 4096 8192 32768``) (not ``perf.optimizers``).
     * - ``--list``
       - List the selected modules/models/optimizers and exit.
     * - ``--baseline-ref``, ``--no-baseline``, ``--no-pytorch``
-      - Implementations to run (see `Implementations`_).
+      - Reference implementations to compare against (see `Implementations`_) (``benchmark`` only).
     * - ``--device``
       - Device (default: ``cuda:0``, or ``cpu`` without CUDA).
     * - ``--cuda-graph``
       - Replay captured CUDA graphs instead of running eagerly.
     * - ``--disable-tf32``
-      - Disable TF32 math in PyTorch (cuBLAS and cuDNN matrix multiplications and convolutions).
+      - Disable TF32 math in PyTorch (cuBLAS and cuDNN matrix multiplications and convolutions) (``benchmark``
+        only).
     * - ``--device-warmup``
       - Warmup time of the device before running, in seconds (default: 2).
     * - ``--seed``

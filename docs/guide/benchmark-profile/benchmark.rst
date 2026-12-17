@@ -15,16 +15,16 @@ Quickstart
     python -m perf.modules benchmark
 
     # benchmark some modules with CUDA graphs, and write all the report formats to a directory
-    python -m perf.modules benchmark --modules Linear "Conv*" LSTM --cuda-graph \
+    python -m perf.modules benchmark --select Linear "Conv*" LSTM --cuda-graph \
         --format markdown html json csv --output-dir benchmark-results
 
     # benchmark a module for a single batch size
-    python -m perf.modules benchmark --modules Linear --batch-sizes 1024
+    python -m perf.modules benchmark --select Linear --batch-sizes 1024
 
 .. tip::
 
     A full run of all the modules takes a while. While iterating on a change, select only the modules of interest
-    (``--modules``), the relevant batch sizes (``--batch-sizes``) and a single reference
+    (``--select``), the relevant batch sizes (``--batch-sizes``) and a single reference
     (``--no-pytorch`` to compare against the baseline only, or ``--no-baseline`` to compare against PyTorch only).
 
 What is benchmarked
@@ -34,8 +34,8 @@ Modules
 ^^^^^^^
 
 ``perf.modules`` benchmarks the forward and backward passes of each |warp-nn| module (activations, layers and
-operators). Select them by category (``--categories activations layers operators``) and/or by name
-(``--modules``, case-insensitive shell-style patterns, e.g. ``--modules Linear "*Norm"``).
+operators). Select them by name (``--select``, case-insensitive shell-style patterns, e.g.
+``--select Linear "*Norm"``).
 
 By default, each module is benchmarked for the batch sizes (number of environments) most commonly used in
 Isaac Lab tasks, and with input sizes representative of Isaac Lab policies:
@@ -152,7 +152,8 @@ The columns of a disabled reference (``--no-pytorch`` or ``--no-baseline``) are 
         report), or ``BatchNorm`` with a batch size of 1 (not supported in training mode, neither by |warp-nn| nor
         PyTorch).
     * - ``—``
-      - Backward pass of a non-differentiable module, and of every model (only their inference is benchmarked).
+      - Not applicable: the backward pass of a non-differentiable module. The models benchmark has no backward
+        column (only their inference is benchmarked).
 
 Report formats
 ^^^^^^^^^^^^^^
@@ -173,11 +174,36 @@ the commits, since the results depend on them (the JSON report has them under it
       - Standalone page with color-coded cells. Hover a cell to see the absolute times and the confidence interval.
     * - ``json``, ``csv``
       - Raw statistics: median and quartiles of the per-iteration times, number of samples and iterations per sample,
-        speedups and their confidence intervals.
+        speedups and their confidence intervals. Each result is keyed by its ``name``, its parameters (``batch size``
+        for the modules and models; none for ``perf.optimizers``) and, in the CSV report, its ``pass``. The JSON
+        results have their ``parameters`` and ``passes``, and the ``metadata`` lists the ``implementations``
+        (``current`` first, then its references) and the ``environment``.
 
-Errors (e.g. a module that fails to build) are listed in the errors section of the reports. The models benchmark also
-exits with a nonzero status, after writing the reports, unless only the baseline implementation failed (e.g. a model
-with a module that the baseline does not have yet) and PyTorch is benchmarked.
+.. _benchmark-errors:
+
+Errors (e.g. a module that fails to build) are listed in the errors section of the reports, and under the ``errors``
+key of each JSON result. Each error is keyed by what failed:
+
+.. list-table::
+    :header-rows: 1
+    :widths: 30 70
+
+    * - Key
+      - Failure
+    * - ``<implementation>`` (e.g. ``baseline``)
+      - The implementation cannot be built (e.g. a module that the baseline does not have yet): none of its passes
+        are timed.
+    * - ``<implementation> (other instance)``
+      - Another instance of the implementation cannot be built (e.g. out of memory): only the instance sets built
+        before it are timed.
+    * - ``<pass>`` (e.g. ``backward``)
+      - The pass fails while it is timed.
+    * - ``benchmark``
+      - An unexpected failure of the whole module, model or optimizer.
+
+The models and optimizers benchmarks also exit with a nonzero status, after writing the reports, unless only the
+baseline implementation failed (e.g. a model with a module that the baseline does not have yet) and PyTorch is
+benchmarked.
 
 Getting reliable results
 ------------------------
@@ -189,7 +215,7 @@ Small differences (a few percent) are easily drowned in noise. To make results u
 * To decide on small differences, increase the sample time and/or the number of samples for the modules of interest,
   e.g. ``--min-sample-time 0.04 --samples 60``, and use more instance sets (``--instance-sets 4``).
 * For large-batch, memory-bound modules, use the **robust mode** (``--robust``, about 2-3x slower), e.g.
-  ``--robust --modules LayerNorm "*Norm"``. See :ref:`benchmark-methodology` for why.
+  ``--robust --select LayerNorm "*Norm"``. See :ref:`benchmark-methodology` for why.
 * Run an A/A test (with the baseline equal to the current implementation, e.g. on a clean working tree with
   ``--baseline-ref HEAD``) to see the noise floor of the machine.
 
@@ -252,11 +278,11 @@ Interleaving
     implementations alike, and none of them is favored by the state left by the previous one.
 
 Instance sets
-    Several instances of each implementation are built (``--instance-sets``), in alternating orders (PyTorch first,
-    then the |warp-nn| implementations in swapped orders: current and baseline, then baseline and current), and each
-    set is measured with its share of the samples and of the time budget (and the same number of rounds). The memory
-    placement of an instance, which depends on the allocation history, can make it a few percent slower than an
-    identical one: alternating build orders and averaging over the instances reduce this bias. For decisions on small
+    Several instances of each implementation are built (``--instance-sets``), in rotated orders (current, PyTorch and
+    baseline, then PyTorch, baseline and current, and so on), so that every implementation changes its position, and
+    each set is measured with its share of the samples and of the time budget (and the same number of rounds). The
+    memory placement of an instance, which depends on the allocation history, can make it a few percent slower than an
+    identical one: rotating build orders and averaging over the instances reduce this bias. For decisions on small
     differences, use more instance sets (e.g. ``--instance-sets 4``, which also makes the speedup robust to an outlier
     instance). If the other instances cannot be built (e.g. out of memory), only the first set is measured.
 

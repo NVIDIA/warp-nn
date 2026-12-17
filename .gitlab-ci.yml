@@ -348,11 +348,11 @@ coverage-report:
     # maximum lifetime (seconds) of the runner pod: keep it above the job timeout (it also covers pod scheduling,
     # image pull and artifacts upload), otherwise the pod is killed before the job times out and uploads its reports
     IPP_RUNNER_EXECUTION_DURATION: "8100"  # timeout (2h) + 15m
+  # shared by all the benchmark jobs (modules, models and optimizers): the dependencies of the `perf` package only
   before_script:
     - nvidia-smi
     - pip install --upgrade pip
-    - python -m pip install --quiet torch
-    - pip install -e .[tests]
+    - pip install -e .[benchmark]
     - !reference [.benchmark-description-check, before_script]
     - !reference [.benchmark-comparisons, before_script]
     - !reference [.benchmark-robust-mode, before_script]
@@ -407,13 +407,6 @@ benchmark-modules-cuda-graph:
 # Custom models (e.g. actuator networks, robot policies) vs PyTorch and vs the baseline branch (model inference only)
 .benchmark-models:
   extends: .benchmark-modules
-  before_script:
-    - nvidia-smi
-    - pip install --upgrade pip
-    - pip install -e .[tests]
-    - !reference [.benchmark-description-check, before_script]
-    - !reference [.benchmark-comparisons, before_script]
-    - !reference [.benchmark-robust-mode, before_script]
   script:
     - python -m perf.models benchmark
         --baseline-ref "${BENCHMARK_BASELINE_REF}"
@@ -461,13 +454,6 @@ benchmark-models-cuda-graph:
 # baseline branch
 .benchmark-optimizers:
   extends: .benchmark-modules
-  before_script:
-    - nvidia-smi
-    - pip install --upgrade pip
-    - pip install -e .[tests]
-    - !reference [.benchmark-description-check, before_script]
-    - !reference [.benchmark-comparisons, before_script]
-    - !reference [.benchmark-robust-mode, before_script]
   script:
     - python -m perf.optimizers benchmark
         --baseline-ref "${BENCHMARK_BASELINE_REF}"

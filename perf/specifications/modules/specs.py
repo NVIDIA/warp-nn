@@ -29,7 +29,7 @@ import torch
 
 import warp as wp
 
-from ..._impl._specs import InputSpec, ModuleSpec
+from ...modules import InputSpec, ModuleSpec
 
 
 FEATURES = 256  # number of features of the element-wise operations and the fully connected layers
@@ -46,7 +46,6 @@ ACTIONS = 12  # output size of the MLP
 def _activation(name: str, torch_factory: Callable[[], Any], **kwargs) -> ModuleSpec:
     return ModuleSpec(
         name=name,
-        category="activations",
         warp=lambda nn: getattr(nn, name)(**kwargs),
         torch=torch_factory,
         inputs=(InputSpec((FEATURES,)),),
@@ -56,7 +55,6 @@ def _activation(name: str, torch_factory: Callable[[], Any], **kwargs) -> Module
 def _operator(name: str, torch_function: Callable[..., Any], *inputs: InputSpec, **kwargs) -> ModuleSpec:
     return ModuleSpec(
         name=name,
-        category="operators",
         warp=lambda nn: getattr(nn, name)(**kwargs),
         torch=lambda: torch_function,
         inputs=inputs or (InputSpec((FEATURES,)),),
@@ -66,7 +64,6 @@ def _operator(name: str, torch_function: Callable[..., Any], *inputs: InputSpec,
 def _bitwise(name: str, torch_function: Callable[..., Any], num_inputs: int) -> ModuleSpec:
     return ModuleSpec(
         name=name,
-        category="operators",
         warp=lambda nn: getattr(nn, name)(),
         torch=lambda: torch_function,
         inputs=(InputSpec((FEATURES,), integer=True),) * num_inputs,
@@ -77,7 +74,6 @@ def _bitwise(name: str, torch_function: Callable[..., Any], num_inputs: int) -> 
 def _non_differentiable(name: str, torch_function: Callable[..., Any], *inputs: InputSpec, **kwargs) -> ModuleSpec:
     return ModuleSpec(
         name=name,
-        category="operators",
         warp=lambda nn: getattr(nn, name)(**kwargs),
         torch=lambda: torch_function,
         inputs=inputs or (InputSpec((FEATURES,)),),
@@ -92,7 +88,7 @@ def _layer(
     *inputs: InputSpec,
     call: Callable[..., Any] | None = None,
 ) -> ModuleSpec:
-    spec = ModuleSpec(name=name, category="layers", warp=warp_factory, torch=torch_factory, inputs=inputs)
+    spec = ModuleSpec(name=name, warp=warp_factory, torch=torch_factory, inputs=inputs)
     return spec if call is None else dataclasses.replace(spec, call=call)
 
 
@@ -161,7 +157,6 @@ SPECS: tuple[ModuleSpec, ...] = (
     _activation("Mish", torch.nn.Mish),
     ModuleSpec(
         name="PReLU",
-        category="activations",
         warp=lambda nn: nn.PReLU(),
         torch=lambda: _torch_prelu,
         inputs=(_VECTOR, InputSpec((FEATURES,), low=0.0, high=0.5)),

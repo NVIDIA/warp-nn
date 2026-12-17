@@ -13,4 +13,5 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Specifications of the benchmarked and profiled modules (``modules``) and models (``models``)."""
+"""Specifications of the benchmarked and profiled modules (``modules``), models (``models``) and optimizers
+(``optimizers``)."""

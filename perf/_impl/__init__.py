@@ -13,5 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Implementation (private) of the benchmarks and profiling, whose entry points are ``perf.modules`` and
-``perf.models``."""
+"""Generic implementation (private) of the benchmarks and profiling, independent of what is benchmarked.
+
+The entry points (e.g. ``perf.modules``, ``perf.models`` and ``perf.optimizers``) declare what they benchmark (see
+:py:class:`_specs.Benchmark`) and run it with :py:func:`_main.main`."""

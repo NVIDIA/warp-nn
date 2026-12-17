@@ -23,7 +23,7 @@ import sys
 
 import warp as wp
 
-from perf._impl import _baseline
+from perf.implementations import baseline as _baseline
 
 
 pytestmark = pytest.mark.skipif(shutil.which("git") is None, reason="git is not available")
@@ -121,13 +121,14 @@ def test_import_baseline_missing_reference(repository, tmp_path):
 def test_import_baseline(repository, tmp_path, monkeypatch):
     monkeypatch.setattr(sys, "path", list(sys.path))  # restore the module search path afterwards
     try:
-        nn, commit = _baseline.import_baseline(
+        package, commit = _baseline.import_baseline(
             "baseline-branch", repository=repository, destination=tmp_path, package="fake_pkg", alias="fake_pkg_alias"
         )
-        assert nn.__name__ == "fake_pkg_alias.nn"
+        # the root package is imported (its sub-packages are imported by the specifications)
+        assert package.__name__ == "fake_pkg_alias"
         importlib.import_module("fake_pkg_alias.kernels")  # registers a Warp module named after the Python module
         assert "fake_pkg_alias.kernels" in wp._src.context.user_modules
-        assert nn.VALUE == "committed"
+        assert importlib.import_module("fake_pkg_alias.nn").VALUE == "committed"
         assert commit == _baseline.resolve_commit("baseline-branch", repository=repository)
         assert str(tmp_path) in sys.path
     finally:
@@ -137,21 +138,21 @@ def test_import_baseline(repository, tmp_path, monkeypatch):
     assert "fake_pkg_alias.kernels" not in wp._src.context.user_modules
     # it can be imported again
     try:
-        nn, _ = _baseline.import_baseline(
+        _baseline.import_baseline(
             "baseline-branch",
             repository=repository,
             destination=tmp_path / "again",
             package="fake_pkg",
             alias="fake_pkg_alias",
         )
-        assert nn.VALUE == "committed"
+        assert importlib.import_module("fake_pkg_alias.values").VALUE == "committed"
     finally:
         _baseline.unload_baseline(destination=tmp_path / "again", alias="fake_pkg_alias")
 
 
 def test_import_baseline_failure_cleanup(repository, tmp_path):
     # the exported package cannot be imported: the import is undone
-    (repository / "fake_pkg" / "nn.py").write_text("raise ImportError('broken')\n")
+    (repository / "fake_pkg" / "__init__.py").write_text("raise ImportError('broken')\n")
     _git(repository, "commit", "--quiet", "-am", "broken")
     with pytest.raises(ImportError, match="broken"):
         _baseline.import_baseline(

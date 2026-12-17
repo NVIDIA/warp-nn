@@ -3,9 +3,9 @@
 Profile
 =======
 
-Profiling runs the same workloads as the :ref:`benchmarks <benchmark>` under a profiler, so that each pass,
-implementation and layer can be inspected on a timeline. Use the ``profile`` command instead of ``benchmark``, with
-NVIDIA Nsight Systems (``--profiler nsys``, the default) or Tracy (``--profiler tracy``) (see
+Profiling runs the same workloads as the :ref:`benchmarks <benchmark>`, with the current |warp-nn| implementation
+alone, under a profiler, so that each pass can be inspected on a timeline. Use the ``profile`` command instead of
+``benchmark``, with NVIDIA Nsight Systems (``--profiler nsys``, the default) or Tracy (``--profiler tracy``) (see
 :ref:`benchmark-profile` for the setup).
 
 Quickstart
@@ -17,11 +17,11 @@ Quickstart
 
         .. code-block:: bash
 
-            # profile the Linear module (current Warp-NN implementation only) with Nsight Systems
+            # profile the Linear module (current Warp-NN implementation) with Nsight Systems
             nsys profile --trace=cuda,nvtx,osrt \
-                python -m perf.modules profile --modules Linear --batch-sizes 1024 --no-pytorch --no-baseline
+                python -m perf.modules profile --select Linear --batch-sizes 1024
 
-            # summarize the time per iteration and per layer
+            # summarize the time per iteration
             nsys stats --report nvtx_sum report1.nsys-rep
 
             # open the timeline
@@ -32,10 +32,9 @@ Quickstart
         .. code-block:: bash
 
             # launch the Tracy client (./Tracy) and click on Connect, then
-            # profile the Linear module (current Warp-NN implementation only) with Tracy
+            # profile the Linear module (current Warp-NN implementation) with Tracy
             export OMNI_KIT_ACCEPT_EULA=yes  # accept the Omniverse Kit EULA
-            python -m perf.modules profile --profiler tracy \
-                --modules Linear --batch-sizes 1024 --no-pytorch --no-baseline
+            python -m perf.modules profile --profiler tracy --select Linear --batch-sizes 1024
 
         See `Tracy`_ for the requirements (Omniverse Kit and a Tracy client).
 
@@ -44,9 +43,11 @@ Quickstart
 Options
 -------
 
-In addition to the :ref:`shared options <shared-options>` (selection, implementations and execution), the
-``profile`` command accepts the following options. Unlike benchmarks, profiling does not compare the implementations
-and writes no report: the timing, statistics and output options of ``benchmark`` are not accepted.
+In addition to the :ref:`shared options <shared-options>` (selection and execution), the ``profile`` command accepts
+the following options. Unlike benchmarks, profiling runs the current implementation alone (PyTorch and the baseline,
+which are only needed to compare timings, are not loaded) and writes no report: the reference implementations
+(``--no-pytorch``, ``--no-baseline``, ``--baseline-ref``), ``--disable-tf32``, and the timing, statistics and output
+options of ``benchmark`` are not accepted.
 
 .. list-table::
     :header-rows: 1
@@ -57,19 +58,16 @@ and writes no report: the timing, statistics and output options of ``benchmark``
     * - ``--profiler {nsys,tracy}``
       - Profiler to emit the ranges for (default: ``nsys``).
     * - ``--profile-iterations``
-      - Profiled iterations of each pass of each implementation (default: 10).
+      - Profiled iterations of each pass (default: 10).
     * - ``--passes {forward,backward}``
-      - Profiled passes (default: both) (not ``perf.optimizers``, whose single ``step`` pass is always profiled, in
-        ``<spec> / <impl> / step`` ranges).
-    * - ``--no-layer-ranges``
-      - Do not annotate the submodule (layer) calls of the eager forward passes (not ``perf.optimizers``).
+      - Profiled passes (default: both) (``perf.modules`` only: the single pass of ``perf.models``, ``forward``, and
+        of ``perf.optimizers``, ``step``, in ``<spec> / <impl> / step`` ranges, is always profiled).
     * - ``--tracy-python``
       - Record the Python function calls with Tracy, instead of the named zones.
 
 .. tip::
 
-    Combine ``--no-pytorch`` and ``--no-baseline`` to profile the current implementation alone, and narrow the
-    selection to one module/model and batch size to keep the timeline readable.
+    Narrow the selection to one module/model and batch size to keep the timeline readable.
 
 What is in the timeline
 -----------------------
@@ -87,44 +85,31 @@ execution, including the kernels.
     * - Range
       - Contents
     * - ``<name> [<batch size>]``
-      - All the passes of all the implementations of a module/model, for a batch size.
-    * - ``<name> [<batch size>] / <implementation> / <pass>``
-      - One iteration of a pass of an implementation (``torch``, ``current`` or ``baseline``).
-    * - ``<name> [<batch size>] / <implementation> / <layer> (<class>)``
-      - One call of a submodule (e.g. ``mlp.0 (Linear)``), nested in the iterations.
+      - All the passes of a module/model, for a batch size.
+    * - ``<name> [<batch size>] / current / <pass>``
+      - One iteration of a pass of the current implementation.
 
-For example, ``Linear [1024] / current / forward``. Modules without submodules (such as ``Linear``) have no layer
-ranges: the layers of a model are named, for example, ``H1 policy MLP [1024] / current / mlp.0 (Linear)``.
-The names are fully qualified so that the profilers' summaries, which aggregate the ranges by name, directly give the
-statistics of each module/model, batch size, implementation and pass (or layer).
-
-.. note::
-
-    Layer ranges are only emitted in **eager forward** passes: the replays of CUDA graphs and the backward passes do not
-    call the submodules. The annotations add a little host overhead (e.g. they disable PyTorch's fast path of module
-    calls); disable them with ``--no-layer-ranges`` when the host overhead matters.
+For example, ``Linear [1024] / current / forward``. The names are fully qualified so that the profilers' summaries,
+which aggregate the ranges by name, directly give the statistics of each module/model, batch size and pass.
 
 Execution order
 ^^^^^^^^^^^^^^^
 
-For each module/model and batch size, one instance of each implementation is built, then each pass is profiled
-implementation by implementation, so that the implementations of a pass are next to each other in the timeline:
+For each module/model and batch size, one instance of the current implementation is built, then each pass is
+profiled:
 
 .. code-block:: text
 
-    1. build (outside the profiled ranges), one implementation after the other:
-       torch      forward, forward recorded for the backward pass (autograd graph), backward
-       current    forward (compiling/loading the kernels), forward recorded for the backward pass (tape), backward
-       baseline   same as current
-       (with --cuda-graph, each implementation also captures its graphs)
+    1. build (outside the profiled ranges):
+       forward (compiling/loading the kernels), forward recorded for the backward pass (tape), backward
+       (with --cuda-graph, the passes are also captured in graphs)
     2. profiling (in the "<name> [<batch size>]" range), pass by pass:
-       forward    torch: warmup + N iterations, then current: warmup + N, then baseline: warmup + N
-       backward   torch: warmup + N iterations, then current: warmup + N, then baseline: warmup + N
+       forward    warmup + N iterations
+       backward   warmup + N iterations
 
-The backward iterations replay the backward pass of the forward pass recorded when building (PyTorch's
-``retain_graph=True``, |warp-nn|'s tape): they do not run a forward pass. Disabled implementations, unselected passes
-(``--passes``; the builds still run both), and the backward pass of non-differentiable modules/models are skipped,
-without changing the order of the remaining steps.
+The backward iterations replay the backward pass of the forward pass recorded when building (|warp-nn|'s tape): they
+do not run a forward pass. Unselected passes (``--passes``; the build still runs both) and the backward pass of
+non-differentiable modules are skipped, without changing the order of the remaining steps.
 
 NVIDIA Nsight Systems
 ---------------------
@@ -139,11 +124,11 @@ Recording
 
     # whole run in a single report (the builds, e.g. kernel compilation, are between the profiled ranges)
     nsys profile --trace=cuda,nvtx,osrt \
-        python -m perf.modules profile --modules Linear --batch-sizes 1024
+        python -m perf.modules profile --select Linear --batch-sizes 1024
 
     # one report per module/model and batch size, excluding the builds
     nsys profile --trace=cuda,nvtx,osrt --capture-range=cudaProfilerApi --capture-range-end=repeat \
-        python -m perf.modules profile --modules Linear LSTM
+        python -m perf.modules profile --select Linear LSTM
 
 The reports are written to the current directory as ``report<n>.nsys-rep``, numbered from the first unused number
 (so ``report1.nsys-rep`` in the examples may be another number). With ``--capture-range-end=repeat``, there is one
@@ -172,7 +157,7 @@ batch size is surrounded by a CUDA profiler API capture range (``cudaProfilerSta
 Summary statistics
 ^^^^^^^^^^^^^^^^^^
 
-``nsys stats`` aggregates the ranges by name, giving e.g. the median time per iteration and per layer of each
+``nsys stats`` aggregates the ranges by name, giving e.g. the median time per iteration of each
 implementation:
 
 .. code-block:: bash
@@ -241,7 +226,7 @@ Recording
 
    .. code-block:: bash
 
-       python -m perf.modules profile --profiler tracy --modules Linear --batch-sizes 1024
+       python -m perf.modules profile --profiler tracy --select Linear --batch-sizes 1024
 
 The zones are host (CPU) zones: the iteration zones include the device execution (thanks to the device
 synchronization), but the kernels are not shown. At the end, the session waits 2 seconds before stopping, so that the

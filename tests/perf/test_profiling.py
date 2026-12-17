@@ -16,37 +16,39 @@
 import pytest
 
 import argparse
+import dataclasses
 import functools
 import io
 import re
 import sys
 import types
-import torch
 
-import numpy as np
 import warp as wp
 
-import warp_nn.nn as nn
+import warp_nn
 from perf import models, modules
 from perf._impl import _cli, _main, _profiling
-from perf._impl._benchmark import CURRENT, TORCH
-from perf._impl._runners import Runner, build_torch_runner, build_warp_runner
-from perf._impl._specs import InputSpec, Labels, ModuleSpec
-from perf.specs.models import SPECS as MODEL_SPECS
-from perf.specs.models import MlpModel, TorchMlpModel, mlp_model_class
-from perf.specs.modules import SPECS as MODULE_SPECS
+from perf._impl._specs import Implementation
+from perf.implementations import CURRENT, TORCH, WarpTorchSession
+from perf.modules import InputSpec, ModuleSpec
+from perf.optimizers import OptimizerSpec
+from perf.specifications.models import SPECS as MODEL_SPECS
+from perf.specifications.models import TorchMlpModel, mlp_model_class
+from perf.specifications.modules import SPECS as MODULE_SPECS
+from perf.specifications.optimizers import SPECS as OPTIMIZER_SPECS
 
 
 DEVICE = "cuda:0" if wp.is_cuda_available() else "cpu"
-# small differentiable model with nested submodules: mlp (Sequential) -> mlp.0 (Linear), mlp.1 (ELU), mlp.2 (Linear)
+# small differentiable model
 TINY_MLP = ModuleSpec(
     name="Tiny MLP",
-    category="models",
     warp=lambda nn: mlp_model_class(nn)(3, (4,), 2),
     torch=lambda: TorchMlpModel(3, (4,), 2),
     inputs=(InputSpec((3,)),),
+    batch_size=2,
 )
-TINY_MLP_LAYERS = ["mlp (Sequential)", "mlp.0 (Linear)", "mlp.1 (ELU)", "mlp.2 (Linear)"]
+WARP_NN = Implementation(CURRENT, "warp-nn", handle=warp_nn)
+PYTORCH = Implementation(TORCH, "PyTorch")
 
 
 class RecordingProfiler(_profiling.Profiler):
@@ -95,11 +97,55 @@ class RecordingProfiler(_profiling.Profiler):
         return tree
 
 
-def _profile(spec=TINY_MLP, **kwargs):
+def _session(*, pytorch: bool = True, cuda_graph: bool = False) -> WarpTorchSession:
+    implementations = [WARP_NN, *([PYTORCH] if pytorch else [])]
+    return WarpTorchSession(implementations, device=DEVICE, cuda_graph=cuda_graph)
+
+
+def _profile(spec=TINY_MLP, *, pytorch: bool = True, cuda_graph: bool = False, **kwargs):
     profiler = RecordingProfiler()
-    options = dict(implementations={CURRENT: nn}, device=DEVICE, cuda_graph=False, iterations=2, seed=0)
-    result = _profiling.run_profile(spec, 2, profiler=profiler, **{**options, **kwargs})
+    session = _session(pytorch=pytorch, cuda_graph=cuda_graph)
+    result = _profiling.run_profile(spec, session=session, profiler=profiler, **{"iterations": 2, **kwargs})
     return result, profiler
+
+
+@dataclasses.dataclass(frozen=True)
+class FailingPass:
+    """Specification wrapping another one, whose candidate forward pass fails after a number of calls."""
+
+    spec: ModuleSpec
+    calls: int
+
+    @property
+    def name(self):
+        return self.spec.name
+
+    @property
+    def parameters(self):
+        return self.spec.parameters
+
+    @property
+    def passes(self):
+        return self.spec.passes
+
+    def build(self, implementation, context):
+        runner = dict(self.spec.build(implementation, context))
+        if implementation.name != CURRENT:
+            return runner
+        forward, calls = runner["forward"], []
+
+        def failing():
+            calls.append(None)
+            if len(calls) > self.calls:
+                raise RuntimeError("out of memory")
+            return forward()
+
+        return {**runner, "forward": failing}
+
+
+def _spec(specs, name: str, batch_size: int = 2) -> ModuleSpec:
+    # a module (or model) specification, for a batch size
+    return dataclasses.replace(next(spec for spec in specs if spec.name == name), batch_size=batch_size)
 
 
 # --- profilers
@@ -127,32 +173,32 @@ def test_profilers_are_registered_by_name():
     assert _profiling.PROFILERS == {"nsys": _profiling.NsysProfiler, "tracy": _profiling.TracyProfiler}
 
 
-def _fake_nsys(monkeypatch, *, cuda: bool) -> list:
-    # record the NVTX (``nvtx`` package) and CUDA profiler API (Warp's) calls, independently of the installed packages
-    # and of the devices
+def _fake_nvtx(monkeypatch) -> list:
+    # record the NVTX calls (``nvtx`` package), independently of the installed packages
     calls = []
     fake_nvtx = types.ModuleType("nvtx")
     fake_nvtx.push_range = lambda name: calls.append(("push", name))
     fake_nvtx.pop_range = lambda: calls.append(("pop",))
     monkeypatch.setitem(sys.modules, "nvtx", fake_nvtx)
-    monkeypatch.setattr(wp, "is_cuda_available", lambda: cuda)
-    monkeypatch.setattr(wp, "get_cuda_device", lambda: "cuda:0")
-    monkeypatch.setattr(wp, "cuda_profiler_start", lambda device: calls.append(("start", device)))
-    monkeypatch.setattr(wp, "cuda_profiler_stop", lambda device: calls.append(("stop", device)))
     return calls
 
 
-@pytest.mark.parametrize("session", [None, "1234"])
-def test_nsys_profiler(monkeypatch, capsys, session):
-    calls = _fake_nsys(monkeypatch, cuda=True)
+def _set_nsys_session(monkeypatch, session):
     if session is None:
         monkeypatch.delenv("NSYS_PROFILING_SESSION_ID", raising=False)
     else:
         monkeypatch.setenv("NSYS_PROFILING_SESSION_ID", session)
-    with _profiling.NsysProfiler() as profiler, profiler.capture(), profiler.range("range"):
+
+
+@pytest.mark.parametrize("session", [None, "1234"])
+def test_nsys_profiler(monkeypatch, capsys, session):
+    calls = _fake_nvtx(monkeypatch)
+    _set_nsys_session(monkeypatch, session)
+    capture = (lambda: calls.append(("start",)), lambda: calls.append(("stop",)))
+    with _profiling.NsysProfiler(capture=capture) as profiler, profiler.capture(), profiler.range("range"):
         pass
-    # the capture range is started and stopped with Warp's CUDA profiler API, on the CUDA device
-    assert calls == [("start", "cuda:0"), ("push", "range"), ("pop",), ("stop", "cuda:0")]
+    # the capture range is started and stopped with the given functions (e.g. the session's CUDA profiler API)
+    assert calls == [("start",), ("push", "range"), ("pop",), ("stop",)]
     # warn that the ranges are not recorded outside of Nsight Systems (suggesting to trace CUDA too)
     err = capsys.readouterr().err
     assert ("not running under Nsight Systems" in err) is (session is None)
@@ -161,20 +207,32 @@ def test_nsys_profiler(monkeypatch, capsys, session):
 
 
 @pytest.mark.parametrize("session", [None, "1234"])
-def test_nsys_profiler_without_cuda(monkeypatch, capsys, session):
-    calls = _fake_nsys(monkeypatch, cuda=False)
-    if session is None:
-        monkeypatch.delenv("NSYS_PROFILING_SESSION_ID", raising=False)
-    else:
-        monkeypatch.setenv("NSYS_PROFILING_SESSION_ID", session)
+def test_nsys_profiler_without_capture_ranges(monkeypatch, capsys, session):
+    calls = _fake_nvtx(monkeypatch)
+    _set_nsys_session(monkeypatch, session)
     with _profiling.NsysProfiler() as profiler, profiler.capture(), profiler.range("range"):
         pass
-    # the NVTX ranges are emitted, but not the capture ranges (CUDA profiler API)
+    # the NVTX ranges are emitted, but not the capture ranges
     assert calls == [("push", "range"), ("pop",)]
     err = capsys.readouterr().err
-    assert "CUDA is not available: there are no CUDA profiler API capture ranges" in err
+    assert "there are no capture ranges" in err and "--capture-range=cudaProfilerApi" in err
     # outside of Nsight Systems, the suggested command does not trace CUDA
     assert ("`nsys profile --trace=nvtx,osrt`" in err) is (session is None)
+
+
+def test_session_capture_range(monkeypatch):
+    # the capture ranges of the Warp/PyTorch session are the CUDA profiler API, through Warp, on the CUDA device
+    calls = []
+    monkeypatch.setattr(wp, "is_cuda_available", lambda: True)
+    monkeypatch.setattr(wp, "get_cuda_device", lambda: "cuda:0")
+    monkeypatch.setattr(wp, "cuda_profiler_start", lambda device: calls.append(("start", device)))
+    monkeypatch.setattr(wp, "cuda_profiler_stop", lambda device: calls.append(("stop", device)))
+    start, stop = _session().capture_range()
+    start()
+    stop()
+    assert calls == [("start", "cuda:0"), ("stop", "cuda:0")]
+    monkeypatch.setattr(wp, "is_cuda_available", lambda: False)
+    assert _session().capture_range() is None
 
 
 def test_nsys_profiler_requires_nvtx(monkeypatch):
@@ -339,177 +397,50 @@ def test_tracy_profiler_without_kit(monkeypatch):
     assert (sys.stdout, sys.stderr) == streams
 
 
-# --- layer annotations
-
-
-def test_annotate_warp_layers():
-    profiler, model, other = RecordingProfiler(), MlpModel(3, (4,), 2), MlpModel(3, (4,), 2)
-    classes = {type(module) for module in [model.mlp, *model.mlp.modules()]}
-    originals = {cls: cls.__dict__.get("__call__") for cls in classes}
-    input = wp.ones((2, 3), dtype=wp.float32)
-    expected = model(input).numpy()
-    with _profiling.annotate_layers(model, profiler, prefix="model / "):
-        np.testing.assert_array_equal(model(input).numpy(), expected)
-        assert profiler.tree() == [
-            (0, "model / mlp (Sequential)"),
-            (1, "model / mlp.0 (Linear)"),
-            (1, "model / mlp.1 (ELU)"),
-            (1, "model / mlp.2 (Linear)"),
-        ]
-        # other instances of the same classes are not annotated
-        del profiler.events[:]
-        other(input)
-        assert profiler.events == []
-    # the classes are restored
-    assert {cls: cls.__dict__.get("__call__") for cls in classes} == originals
-    model(input)
-    assert profiler.events == []
-
-
-def test_annotate_warp_layers_of_subclasses():
-    # a subclass inheriting its call (B) or extending it with super() (C) opens a single range per call
-    class A(nn.Module):
-        def __call__(self, input):
-            return input
-
-    class B(A):
-        pass
-
-    class C(A):
-        def __call__(self, input):
-            return super().__call__(input)
-
-    class Model(nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.a, self.b, self.c = A(), B(), C()
-            super().__post_init__()
-
-        def __call__(self, input):
-            return self.c(self.b(self.a(input)))
-
-    profiler, model = RecordingProfiler(), Model()
-    with _profiling.annotate_layers(model, profiler):
-        assert model(1) == 1
-    assert profiler.tree() == [(0, "a (A)"), (0, "b (B)"), (0, "c (C)")]
-    # the inherited call is not left on the subclass
-    assert "__call__" not in B.__dict__ and B.__call__ is A.__call__
-
-
-def test_annotate_warp_layers_closes_ranges_and_restores_on_errors():
-    class Failing(nn.Module):
-        def __call__(self, input):
-            raise ValueError("failure")
-
-    class Model(nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.failing = Failing()
-            super().__post_init__()
-
-        def __call__(self, input):
-            return self.failing(input)
-
-    profiler, model = RecordingProfiler(), Model()
-    with pytest.raises(ValueError, match="failure"):
-        with _profiling.annotate_layers(model, profiler):
-            model(1)
-    assert profiler.tree() == [(0, "failing (Failing)")]
-    assert getattr(Failing.__call__, "__wrapped__", None) is None
-
-
-def test_annotate_torch_layers():
-    profiler, model = RecordingProfiler(), TorchMlpModel(3, (4,), 2)
-    with _profiling.annotate_layers(model, profiler, prefix="model / "), torch.no_grad():
-        model(torch.ones(2, 3))
-    assert profiler.tree() == [
-        (0, "model / mlp (Sequential)"),
-        (1, "model / mlp.0 (Linear)"),
-        (1, "model / mlp.1 (ELU)"),
-        (1, "model / mlp.2 (Linear)"),
-    ]
-    # the hooks are removed
-    assert all(not module._forward_pre_hooks and not module._forward_hooks for module in model.modules())
-
-
-def test_annotate_torch_layers_closes_ranges_on_errors():
-    model = torch.nn.Sequential(torch.nn.Linear(3, 2))
-    profiler = RecordingProfiler()
-    with _profiling.annotate_layers(model, profiler):
-        with pytest.raises(RuntimeError):
-            model(torch.ones(2, 5))  # wrong number of features
-    assert profiler.tree() == [(0, "0 (Linear)")]
-
-
-@pytest.mark.parametrize("module", [torch.add, len, None])
-def test_annotate_layers_ignores_functions(module):
-    profiler = RecordingProfiler()
-    with _profiling.annotate_layers(module, profiler):
-        pass
-    assert profiler.events == []
-
-
-# --- profiling a spec
-
-
-def test_runners_keep_their_module():
-    arrays = TINY_MLP.sample_inputs(2, np.random.default_rng(0))
-    runner = build_warp_runner(TINY_MLP, nn, arrays, device=DEVICE, cuda_graph=False)
-    assert type(runner.module).__name__ == "MlpModel"
-    runner = build_torch_runner(TINY_MLP, arrays, device=DEVICE, cuda_graph=False)
-    assert isinstance(runner.module, TorchMlpModel)
+# --- run_profile
 
 
 def test_run_profile_ranges():
-    result, profiler = _profile(pytorch=True)
-    assert not result.errors and not result.timings
+    # the candidate (the session's first implementation) is profiled alone: the references are not even built
+    built = []
+    spec = dataclasses.replace(TINY_MLP, torch=lambda: built.append("torch"))
+    result, profiler = _profile(spec)
+    assert not result.errors and not result.timings and not built
     assert profiler.events[0] == ("start",) and profiler.events[-1] == ("stop",)
-    # passes, then implementations (PyTorch first); each iteration in its range, with the layers in the forward pass
+    # each iteration of each pass in its range
     label = "Tiny MLP [2]"
     expected = [(0, label)]
-    for name in (TORCH, CURRENT):
-        for _ in range(2):
-            expected.append((1, f"{label} / {name} / forward"))
-            expected += [
-                (depth + 2, f"{label} / {name} / {layer}") for depth, layer in zip([0, 1, 1, 1], TINY_MLP_LAYERS)
-            ]
-    for name in (TORCH, CURRENT):
-        expected += [(1, f"{label} / {name} / backward")] * 2
-    assert profiler.tree() == expected
-
-
-def test_run_profile_without_layer_ranges():
-    _, profiler = _profile(layers=False, pytorch=False, iterations=3)
-    label = "Tiny MLP [2]"
-    expected = [(0, label), *[(1, f"{label} / current / {pass_}") for pass_ in ("forward", "backward") for _ in "abc"]]
+    for pass_ in ("forward", "backward"):
+        expected += [(1, f"{label} / current / {pass_}")] * 2
     assert profiler.tree() == expected
 
 
 def test_run_profile_inference_only_models():
-    spec = next(spec for spec in MODEL_SPECS if spec.name == "Newton GRU")
+    spec = _spec(MODEL_SPECS, "Newton GRU")
     result, profiler = _profile(spec, pytorch=False, iterations=1)
-    assert not result.errors
-    ranges = profiler.ranges()
-    assert ranges[:2] == ["Newton GRU [2]", "Newton GRU [2] / current / forward"]
-    assert not any(name.endswith("backward") for name in ranges)
-    assert any(name.startswith("Newton GRU [2] / current / layer_0 (") for name in ranges)
+    assert not result.errors and result.passes == ("forward",)
+    # a single range per iteration, and no backward pass
+    assert profiler.tree() == [(0, "Newton GRU [2]"), (1, "Newton GRU [2] / current / forward")]
 
 
-def test_run_profile_single_modules_have_no_layer_ranges():
-    spec = next(spec for spec in MODULE_SPECS if spec.name == "Linear")
-    result, profiler = _profile(spec, iterations=1)
+def test_run_profile_modules():
+    result, profiler = _profile(_spec(MODULE_SPECS, "Linear"), iterations=1)
     assert not result.errors
     assert profiler.tree() == [
         (0, "Linear [2]"),
-        *[(1, f"Linear [2] / {name} / {pass_}") for pass_ in ("forward", "backward") for name in (TORCH, CURRENT)],
+        (1, "Linear [2] / current / forward"),
+        (1, "Linear [2] / current / backward"),
     ]
 
 
 @pytest.mark.skipif(not wp.is_cuda_available(), reason="CUDA graphs require a CUDA device")
-def test_run_profile_cuda_graph_replays_have_no_layer_ranges():
-    _, profiler = _profile(cuda_graph=True, iterations=1)
-    assert profiler.ranges() == ["Tiny MLP [2]"] + [
-        f"Tiny MLP [2] / {name} / {pass_}" for pass_ in ("forward", "backward") for name in (TORCH, CURRENT)
+def test_run_profile_cuda_graph_replays():
+    result, profiler = _profile(cuda_graph=True, iterations=1)
+    assert not result.errors
+    assert profiler.ranges() == [
+        "Tiny MLP [2]",
+        "Tiny MLP [2] / current / forward",
+        "Tiny MLP [2] / current / backward",
     ]
 
 
@@ -517,74 +448,47 @@ def test_run_profile_reports_build_errors():
     def fail(nn):
         raise RuntimeError("cannot build")
 
-    spec = ModuleSpec("Failing", "models", warp=fail, torch=TINY_MLP.torch, inputs=TINY_MLP.inputs)
-    result, profiler = _profile(spec)
+    result, profiler = _profile(dataclasses.replace(TINY_MLP, name="Failing", warp=fail))
     assert result.errors == {CURRENT: "RuntimeError: cannot build"}
-    # the other implementations are still profiled, and the captures and ranges closed
-    assert "Failing [2] / torch / forward" in profiler.ranges()
-    assert not any("/ current /" in name for name in profiler.ranges())
-    assert profiler.events[-1] == ("stop",)
-    profiler.tree()
+    # nothing is profiled, and the capture and range are closed
+    assert profiler.tree() == [(0, "Failing [2]")]
+    assert profiler.events[0] == ("start",) and profiler.events[-1] == ("stop",)
 
 
-def test_run_profile_reports_pass_errors(monkeypatch):
-    calls = []
-
-    def build(*args, **kwargs):
-        runner = build_torch_runner(*args, **kwargs)
-
-        def forward():
-            calls.append(None)
-            if len(calls) > 2:  # warmup, then first iteration
-                raise RuntimeError("out of memory")
-            return runner.forward()
-
-        return Runner(forward=forward, backward=runner.backward, inputs=runner.inputs, module=runner.module)
-
-    monkeypatch.setattr(_profiling, "build_torch_runner", build)
-    result, profiler = _profile(iterations=3)
-    assert result.errors == {"torch (forward)": "RuntimeError: out of memory"}
-    # the other passes and implementations are still profiled, and the ranges (and layer annotations) closed
+def test_run_profile_reports_pass_errors():
+    # the profiling runs the forward pass once (warmup), then for the iterations: the second iteration fails
+    result, profiler = _profile(FailingPass(TINY_MLP, calls=2), iterations=3)
+    assert result.errors == {"current (forward)": "RuntimeError: out of memory"}
+    # the other passes are still profiled, and the ranges closed
     ranges = profiler.ranges()
-    assert ranges.count("Tiny MLP [2] / torch / forward") == 2
-    assert ranges.count("Tiny MLP [2] / current / forward") == 3
-    assert ranges.count("Tiny MLP [2] / torch / backward") == 3
+    assert ranges.count("Tiny MLP [2] / current / forward") == 2
+    assert ranges.count("Tiny MLP [2] / current / backward") == 3
     profiler.tree()
 
 
-def test_run_profile_labels():
-    # the passes and the size are named after the labels of the benchmark (here, without a size axis)
-    labels = Labels(passes={"forward": "fwd", "backward": "bwd"}, size=None)
-    result, profiler = _profile(pytorch=False, layers=False, iterations=1, labels=labels)
-    assert not result.errors
-    assert profiler.tree() == [(0, "Tiny MLP"), (1, "Tiny MLP / current / fwd"), (1, "Tiny MLP / current / bwd")]
-
-
-def test_run_profile_labels_pass_errors(monkeypatch):
-    def fail():
-        raise RuntimeError("failure")
-
-    monkeypatch.setattr(_profiling, "build_warp_runner", lambda *args, **kwargs: Runner(fail, None, [], None))
-    result, _ = _profile(pytorch=False, labels=Labels(passes={"forward": "step"}, size=None))
-    assert result.errors == {"current (step)": "RuntimeError: failure"}
-
-
-def test_run_profile_only_labeled_passes():
-    # the passes that are not labeled are not profiled
-    _, profiler = _profile(pytorch=False, layers=False, iterations=1, labels=Labels(passes={"forward": "forward"}))
-    assert profiler.ranges() == ["Tiny MLP [2]", "Tiny MLP [2] / current / forward"]
-    result, profiler = _profile(passes=["backward"], labels=Labels(passes={"forward": "forward"}))
-    assert result.notes == ["no labeled pass to profile (labeled: forward)"] and not profiler.events
+def test_run_profile_without_parameters():
+    # the range names of a spec without parameters (e.g. an optimizer) have no parameter values
+    spec = OPTIMIZER_SPECS[0]
+    result, profiler = _profile(spec, iterations=1)
+    assert not result.errors and result.parameters == {}
+    assert profiler.tree() == [(0, spec.name), (1, f"{spec.name} / current / step")]
 
 
 def test_spec_label():
-    assert _profiling.spec_label(TINY_MLP, 4) == "Tiny MLP [4]"
-    assert _profiling.spec_label(TINY_MLP, 4, sized=False) == "Tiny MLP"
+    # the parameter values of the spec (here, the batch size of a module)
+    assert _profiling.spec_label(dataclasses.replace(TINY_MLP, batch_size=4)) == "Tiny MLP [4]"
+    assert isinstance(OPTIMIZER_SPECS[0], OptimizerSpec)
+    assert _profiling.spec_label(OPTIMIZER_SPECS[0]) == OPTIMIZER_SPECS[0].name
 
 
 def test_run_profile_rejects_non_positive_iterations():
     with pytest.raises(ValueError, match="must be positive"):
         _profile(iterations=0)
+
+
+def test_run_profile_rejects_no_passes():
+    with pytest.raises(ValueError, match="There must be at least one profiled pass"):
+        _profile(passes=[])
 
 
 @pytest.mark.parametrize("pass_", ["forward", "backward"])
@@ -593,68 +497,73 @@ def test_run_profile_selected_passes(pass_):
     assert not result.errors
     ranges = profiler.ranges()
     assert ranges[0] == "Tiny MLP [2]"
-    assert {name.split(" / ")[-1] for name in ranges[1:] if "(" not in name} == {pass_}
-    # the layers are only annotated in the forward passes
-    assert any("(" in name for name in ranges) == (pass_ == "forward")
+    assert {name.split(" / ")[-1] for name in ranges[1:]} == {pass_}
     profiler.tree()
 
 
-def test_run_profile_passes_keep_their_order():
-    _, profiler = _profile(passes=["backward", "forward", "backward"], layers=False, pytorch=False, iterations=1)
+def test_run_profile_passes_keep_their_given_order():
+    # the passes are profiled in the given order, once each (the command line orders them as the benchmark does)
+    _, profiler = _profile(passes=["backward", "forward", "backward"], pytorch=False, iterations=1)
     assert profiler.ranges() == [
         "Tiny MLP [2]",
-        "Tiny MLP [2] / current / forward",
         "Tiny MLP [2] / current / backward",
+        "Tiny MLP [2] / current / forward",
     ]
 
 
+def test_run_profile_ignores_passes_that_the_spec_does_not_have():
+    _, profiler = _profile(passes=["forward", "step"], pytorch=False, iterations=1)
+    assert profiler.ranges() == ["Tiny MLP [2]", "Tiny MLP [2] / current / forward"]
+
+
 def test_run_profile_backward_of_inference_only_models():
-    spec = next(spec for spec in MODEL_SPECS if spec.name == "Newton GRU")
-    result, profiler = _profile(spec, passes=["backward"])
-    assert not result.errors and result.notes == ["not differentiable: there is no backward pass to profile"]
+    result, profiler = _profile(_spec(MODEL_SPECS, "Newton GRU"), passes=["backward"])
+    assert not result.errors and result.notes == ["no pass to profile (the passes of the spec are: forward)"]
     assert profiler.events == []  # nothing built nor captured
-
-
-@pytest.mark.parametrize("passes, got", [([], "none"), (["forward", "other"], "forward, other")])
-def test_run_profile_rejects_invalid_passes(passes, got):
-    with pytest.raises(ValueError, match=rf"The profiled passes must be some of forward, backward \(got {got}\)"):
-        _profile(passes=passes)
 
 
 # --- command line
 
 
+def parse_args(argv: list[str], benchmark=None) -> argparse.Namespace:
+    """Parse the command line arguments of an entry point (by default, the models')."""
+    return _cli.parse_args(argv, benchmark or models.benchmark())
+
+
 def parse_profile_args(argv: list[str]) -> argparse.Namespace:
     """Parse the command line arguments of the models entry point (``profile`` command)."""
-    return _cli.parse_models_args(["profile", *argv], output_name="models", specs=MODEL_SPECS)
+    return parse_args(["profile", *argv])
 
 
 def test_parse_profiling_args():
     args = parse_profile_args(["--profiler", "tracy", "--device", DEVICE])
-    assert (args.command, args.profiler) == ("profile", "tracy")
-    assert (args.profile_iterations, args.no_layer_ranges) == (10, False)
-    assert args.passes == ["forward", "backward"]
-    args = parse_profile_args(
-        ["--profiler", "tracy", "--device", DEVICE, "--profile-iterations", "3", "--no-layer-ranges"]
-    )
-    assert (args.profiler, args.profile_iterations, args.no_layer_ranges) == ("tracy", 3, True)
-    args = parse_profile_args(["--profiler", "tracy", "--device", DEVICE, "--passes", "backward"])
-    assert args.passes == ["backward"] and not args.tracy_python
+    assert (args.command, args.profiler, args.profile_iterations) == ("profile", "tracy", 10)
+    # the models have a single (forward) pass, always profiled
+    assert args.passes == ["forward"] and not args.tracy_python
+    args = parse_profile_args(["--profiler", "tracy", "--device", DEVICE, "--profile-iterations", "3"])
+    assert (args.profiler, args.profile_iterations) == ("tracy", 3)
     assert parse_profile_args(["--profiler", "tracy", "--device", DEVICE, "--tracy-python"]).tracy_python
     # Nsight Systems also profiles the CPU device
     assert parse_profile_args(["--profiler", "nsys", "--device", "cpu"]).profiler == "nsys"
     # Nsight Systems by default, and the profiler can follow the options with several values
     assert parse_profile_args(["--device", DEVICE]).profiler == "nsys"
-    args = parse_profile_args(["--models", "H1*", "--batch-sizes", "2", "--profiler", "tracy", "--device", DEVICE])
+    args = parse_profile_args(["--select", "H1*", "--batch-sizes", "2", "--profiler", "tracy", "--device", DEVICE])
     assert (args.patterns, args.batch_sizes, args.profiler) == (["H1*"], [2], "tracy")
-    # the current implementation can be profiled alone (nothing is compared)
-    args = parse_profile_args(["--profiler", "nsys", "--no-pytorch", "--no-baseline", "--device", DEVICE])
-    assert (args.no_pytorch, args.no_baseline) == (True, True)
+    # the current implementation is profiled alone (nothing is compared)
+    args = parse_profile_args(["--device", DEVICE])
+    assert (args.no_pytorch, args.no_baseline, args.baseline_ref, args.disable_tf32) == (True, True, None, False)
     # the shared execution options
-    args = parse_profile_args(
-        ["--profiler", "nsys", "--device-warmup", "0", "--seed", "3", "--disable-tf32", "--device", DEVICE]
-    )
-    assert (args.device_warmup, args.seed, args.disable_tf32) == (0.0, 3, True)
+    args = parse_profile_args(["--profiler", "nsys", "--device-warmup", "0", "--seed", "3", "--device", DEVICE])
+    assert (args.device_warmup, args.seed) == (0.0, 3)
+
+
+def test_parse_profiling_args_passes():
+    benchmark = modules.benchmark()
+    assert parse_args(["profile", "--device", DEVICE], benchmark).passes == ["forward", "backward"]
+    assert parse_args(["profile", "--passes", "backward", "--device", DEVICE], benchmark).passes == ["backward"]
+    # in the benchmark's order, once each
+    args = parse_args(["profile", "--passes", "backward", "forward", "backward", "--device", DEVICE], benchmark)
+    assert args.passes == ["forward", "backward"]
 
 
 @pytest.mark.parametrize(
@@ -674,12 +583,12 @@ def test_parse_profiling_args():
         (["benchmark", "--profile-iterations", "2"], "unrecognized arguments: --profile-iterations"),
         # a command is required
         ([], "the following arguments are required: {benchmark,profile}"),
-        (["--modules", "Linear"], "invalid choice:"),
+        (["--select", "Linear"], "invalid choice:"),
     ],
 )
 def test_parse_profiling_args_errors(argv, message, capsys):
     with pytest.raises(SystemExit):
-        _cli.parse_modules_args(argv, output_name="modules", specs=MODULE_SPECS)
+        parse_args(argv, modules.benchmark())
     assert message in capsys.readouterr().err
 
 
@@ -693,6 +602,13 @@ def test_parse_profiling_args_errors(argv, message, capsys):
         ["--confidence", "2"],
         ["--min-sample-time", "0"],
         ["--robust"],
+        # a single pass: not selectable
+        ["--passes", "forward"],
+        # the candidate is profiled alone: there are no references to select (nor PyTorch settings)
+        ["--no-pytorch"],
+        ["--no-baseline"],
+        ["--baseline-ref", "HEAD"],
+        ["--disable-tf32"],
     ],
 )
 def test_parse_profiling_args_rejects_benchmark_options(option, capsys):
@@ -708,7 +624,7 @@ def test_help_describes_commands(capsys):
     help_text = " ".join(capsys.readouterr().out.split())
     assert "{benchmark,profile}" in help_text and "Benchmark or profile the forward and backward passes" in help_text
     assert "time the implementations and report their speedups" in help_text
-    assert "run the implementations under a profiler" in help_text
+    assert "run the candidate implementation under a profiler" in help_text
 
 
 def test_help_describes_profiling(capsys):
@@ -716,7 +632,6 @@ def test_help_describes_profiling(capsys):
         modules.main(["profile", "--help"])
     help_text = " ".join(capsys.readouterr().out.split())
     assert "--profiler {nsys,tracy}" in help_text and "--profile-iterations" in help_text
-    assert "--no-layer-ranges" in help_text
     assert "--passes {forward,backward} [{forward,backward} ...]" in help_text
     assert "profiled passes (default: forward backward)" in help_text and "==SUPPRESS==" not in help_text
     assert "--tracy-python" in help_text
@@ -729,86 +644,91 @@ def test_help_describes_profiling(capsys):
 PROFILE_ARGS = ["--batch-sizes", "2", "--profile-iterations", "1", "--device-warmup", "0", "--device", DEVICE]
 
 
+_PROFILER_CLASSES = {"nsys": "NsysProfiler", "tracy": "TracyProfiler"}
+
+
+def _replace_profiler(monkeypatch, profiler: str, make):
+    # replace the profiler class of the entry points with a factory (named as the profiler)
+    factory = type(_PROFILER_CLASSES[profiler], (), {"name": profiler, "__new__": lambda cls, **kwargs: make(**kwargs)})
+    monkeypatch.setattr(_main, _PROFILER_CLASSES[profiler], factory)
+
+
+def _record(monkeypatch, profiler: str) -> RecordingProfiler:
+    # replace a profiler of the entry points with a recording one
+    recording = RecordingProfiler()
+    _replace_profiler(monkeypatch, profiler, lambda **kwargs: recording)
+    return recording
+
+
 @pytest.mark.parametrize("profiler", ["nsys", "tracy"])
 def test_main_profiles_instead_of_benchmarking(monkeypatch, tmp_path, capsys, profiler):
-    recording = RecordingProfiler()
-    monkeypatch.setitem(_profiling.PROFILERS, profiler, lambda: recording)
+    recording = _record(monkeypatch, profiler)
     monkeypatch.setattr(_main, "run_benchmark", None)  # not benchmarked
     monkeypatch.chdir(tmp_path)
-    argv = ["profile", "--profiler", profiler, "--models", "H1*", "Newton LSTM", "--no-baseline", *PROFILE_ARGS]
+    argv = ["profile", "--profiler", profiler, "--select", "H1*", "Newton LSTM", *PROFILE_ARGS]
     assert models.main(argv) == 0
     # no report, and the profiling session is ended
     assert not any(tmp_path.iterdir()) and capsys.readouterr().out == ""
     assert recording.sessions == ["enter", "exit"]
     spec_ranges = [name for depth, name in recording.tree() if depth == 0]
     assert spec_ranges == ["Newton LSTM [2]", "H1 policy MLP [2]"]
-    assert "H1 policy MLP [2] / torch / mlp.0 (Linear)" in recording.ranges()
+    assert recording.ranges() == ["Newton LSTM [2]", "Newton LSTM [2] / current / forward"] + [
+        "H1 policy MLP [2]",
+        "H1 policy MLP [2] / current / forward",
+    ]
 
 
-def test_main_profiles_against_baseline(monkeypatch):
-    recording = RecordingProfiler()
-    monkeypatch.setitem(_profiling.PROFILERS, "tracy", lambda: recording)
-    argv = [
-        "profile",
-        "--profiler",
-        "tracy",
-        "--modules",
-        "Linear",
-        "--baseline-ref",
-        "HEAD",
-        "--no-pytorch",
-        *PROFILE_ARGS,
-    ]
-    argv += ["--no-layer-ranges"]
-    assert modules.main(argv) == 0
-    assert recording.ranges() == ["Linear [2]"] + [
-        f"Linear [2] / {name} / {pass_}" for pass_ in ("forward", "backward") for name in ("current", "baseline")
-    ]
+def test_main_gives_the_session_capture_range_to_nsys(monkeypatch):
+    options = []
+
+    def make_profiler(**kwargs):
+        options.append(kwargs)
+        return RecordingProfiler()
+
+    _replace_profiler(monkeypatch, "nsys", make_profiler)
+    argv = ["profile", "--profiler", "nsys", "--select", "H1*", *PROFILE_ARGS]
+    assert models.main(argv) == 0
+    ((option,),) = [list(kwargs) for kwargs in options]
+    assert option == "capture" and (options[0]["capture"] is None) == (not wp.is_cuda_available())
 
 
 def test_main_profiles_the_current_implementation_alone(monkeypatch):
-    recording = RecordingProfiler()
-    monkeypatch.setitem(_profiling.PROFILERS, "tracy", lambda: recording)
-    argv = ["profile", "--profiler", "tracy", "--modules", "Linear", "--no-pytorch", "--no-baseline", *PROFILE_ARGS]
-    assert modules.main(argv) == 0
+    recording = _record(monkeypatch, "tracy")
+    assert modules.main(["profile", "--profiler", "tracy", "--select", "Linear", *PROFILE_ARGS]) == 0
     assert recording.ranges() == ["Linear [2]", "Linear [2] / current / forward", "Linear [2] / current / backward"]
 
 
 @pytest.mark.parametrize("python", [False, True])
 def test_main_profiles_python_calls_with_tracy(monkeypatch, python):
-    options, recording = [], RecordingProfiler()
+    options = []
 
     def make_profiler(**kwargs):
         options.append(kwargs)
-        return recording
+        return RecordingProfiler()
 
-    monkeypatch.setitem(_profiling.PROFILERS, "tracy", make_profiler)
-    monkeypatch.setattr(_main, "TracyProfiler", make_profiler)
-    argv = ["profile", "--profiler", "tracy", "--modules", "Linear", "--no-baseline", *PROFILE_ARGS]
+    _replace_profiler(monkeypatch, "tracy", make_profiler)
+    argv = ["profile", "--profiler", "tracy", "--select", "Linear", *PROFILE_ARGS]
     assert modules.main(argv + (["--tracy-python"] if python else [])) == 0
-    assert options == [{"python": True} if python else {}]
+    assert options == [{"python": python}]
 
 
 def test_main_profiles_selected_passes(monkeypatch):
-    recording = RecordingProfiler()
-    monkeypatch.setitem(_profiling.PROFILERS, "tracy", lambda: recording)
-    argv = [
-        "profile",
-        "--profiler",
-        "tracy",
-        "--modules",
-        "Linear",
-        "--no-baseline",
-        "--passes",
-        "forward",
-        *PROFILE_ARGS,
-    ]
-    assert modules.main(argv) == 0
-    assert recording.ranges() == ["Linear [2]", "Linear [2] / torch / forward", "Linear [2] / current / forward"]
+    recording = _record(monkeypatch, "tracy")
+    argv = ["profile", "--profiler", "tracy", "--select", "Linear", "--passes", "forward"]
+    assert modules.main([*argv, *PROFILE_ARGS]) == 0
+    assert recording.ranges() == ["Linear [2]", "Linear [2] / current / forward"]
 
 
-@pytest.mark.parametrize("key, status", [("baseline (forward)", 0), ("current (forward)", 1), ("torch (backward)", 1)])
-def test_main_profiling_errors_status(monkeypatch, key, status, capsys):
+@pytest.mark.parametrize(
+    "entry_point, key, status",
+    [
+        # the errors of the candidate fail the entry points that fail on errors (e.g. the models)
+        (models, "current (forward)", 1),
+        (models, "current", 1),
+        (modules, "current (forward)", 0),
+    ],
+)
+def test_main_profiling_errors_status(monkeypatch, entry_point, key, status, capsys):
     run_profile = _main.run_profile
 
     def run(*args, **kwargs):
@@ -816,10 +736,10 @@ def test_main_profiling_errors_status(monkeypatch, key, status, capsys):
         result.errors[key] = "RuntimeError: failure"
         return result
 
-    monkeypatch.setitem(_profiling.PROFILERS, "tracy", RecordingProfiler)
+    _record(monkeypatch, "tracy")
     monkeypatch.setattr(_main, "run_profile", run)
-    argv = ["profile", "--profiler", "tracy", "--models", "H1*", "--no-baseline", *PROFILE_ARGS]
-    assert models.main(argv) == status
+    pattern = ["--select", "H1*"] if entry_point is models else ["--select", "Linear"]
+    assert entry_point.main(["profile", "--profiler", "tracy", *pattern, *PROFILE_ARGS]) == status
     assert f"{key}: RuntimeError: failure" in capsys.readouterr().err
 
 
@@ -827,7 +747,7 @@ def test_main_reports_profiling_session_errors(monkeypatch, capsys):
     # e.g. Omniverse Kit not installed: the error is reported without a traceback, and nothing is profiled
     monkeypatch.setitem(sys.modules, "omni.kit_app", None)
     monkeypatch.setattr(_main, "run_profile", None)
-    argv = ["profile", "--profiler", "tracy", "--models", "H1*", "--no-baseline", *PROFILE_ARGS]
+    argv = ["profile", "--profiler", "tracy", "--select", "H1*", *PROFILE_ARGS]
     assert models.main(argv) == 1
     assert "Unable to start the tracy profiling session: Unable to import Omniverse Kit" in capsys.readouterr().err
 
@@ -836,26 +756,9 @@ def test_main_reports_missing_nvtx(monkeypatch, capsys):
     # the error is reported without a traceback, and nothing is profiled
     monkeypatch.setitem(sys.modules, "nvtx", None)  # (``import nvtx`` raises ImportError)
     monkeypatch.setattr(_main, "run_profile", None)
-    argv = ["profile", "--profiler", "nsys", "--modules", "Linear", "--no-baseline", *PROFILE_ARGS]
+    argv = ["profile", "--profiler", "nsys", "--select", "Linear", *PROFILE_ARGS]
     assert modules.main(argv) == 1
     assert "Unable to start the nsys profiling session: Unable to import the `nvtx` package" in capsys.readouterr().err
-
-
-def test_annotate_torch_layers_hooks_do_not_replace_inputs_or_outputs():
-    class ReturningProfiler(RecordingProfiler):
-        # e.g. NVTX's range_push/range_pop return the range depth
-        def push(self, name):
-            super().push(name)
-            return 1
-
-        def pop(self):
-            super().pop()
-            return 0
-
-    model = torch.nn.Sequential(torch.nn.Identity())
-    input = torch.ones(2, 3)
-    with _profiling.annotate_layers(model, ReturningProfiler()):
-        assert model(input) is input
 
 
 def test_help_formatter():
@@ -880,15 +783,14 @@ def test_help_formatter():
     assert help_text.endswith("--no-help NO_HELP")
 
 
-@pytest.mark.parametrize("parse", [_cli.parse_modules_args, _cli.parse_models_args])
+@pytest.mark.parametrize("entry_point", [modules, models])
 @pytest.mark.parametrize("command", ["benchmark", "profile"])
-def test_help_does_not_repeat_defaults(capsys, parse, command):
-    specs = MODULE_SPECS if parse is _cli.parse_modules_args else MODEL_SPECS
+def test_help_does_not_repeat_defaults(capsys, entry_point, command):
     with pytest.raises(SystemExit):
-        parse([command, "--help"], output_name="name", specs=specs)
+        parse_args([command, "--help"], entry_point.benchmark())
     help_text = " ".join(capsys.readouterr().out.split())
     # the defaults stated by the help are not appended again, and the other defaults are appended
     assert re.search(r"\(default: [^)]*\) \(default:", help_text) is None
     assert "(default: None)" not in help_text and "(default: False)" not in help_text
     assert "name patterns, e.g." in help_text and "(default: all)" in help_text
-    assert f"batch sizes (default: {list(_cli.BATCH_SIZES)})" in help_text
+    assert f"batch sizes (default: {list(modules.BATCH_SIZES)})" in help_text

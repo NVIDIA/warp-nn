@@ -22,12 +22,9 @@ defined in the other sub-modules of this package. To benchmark another model, ap
 
 from __future__ import annotations
 
-from ..._impl._specs import InputSpec, ModuleSpec
+from ...modules import InputSpec, ModuleSpec
 from .mlp import TorchMlpModel, mlp_model_class
 from .recurrent import TorchGruCellModel, TorchLstmModel, gru_cell_model_class, lstm_model_class
-
-
-CATEGORY = "models"
 
 
 def _call_lstm(module, input, hidden, cell):
@@ -45,7 +42,6 @@ def _call_gru_cells(module, input, hidden):
 def _mlp(name: str, input_size: int, hidden_sizes: tuple[int, ...], output_size: int) -> ModuleSpec:
     return ModuleSpec(
         name=name,
-        category=CATEGORY,
         warp=lambda nn: mlp_model_class(nn)(input_size, hidden_sizes, output_size),
         torch=lambda: TorchMlpModel(input_size, hidden_sizes, output_size),
         inputs=(InputSpec((input_size,)),),
@@ -58,7 +54,6 @@ def _lstm(name: str, input_size: int, hidden_size: int) -> ModuleSpec:
     state = InputSpec((hidden_size,), low=0.0, high=0.0)
     return ModuleSpec(
         name=name,
-        category=CATEGORY,
         warp=lambda nn: lstm_model_class(nn)(input_size, hidden_size),
         torch=lambda: TorchLstmModel(input_size, hidden_size),
         inputs=(InputSpec((1, input_size)), state, state),
@@ -71,7 +66,6 @@ def _gru_cells(name: str, input_size: int, hidden_size: int, *, num_layers: int,
     # one time step from zero states
     return ModuleSpec(
         name=name,
-        category=CATEGORY,
         warp=lambda nn: gru_cell_model_class(nn)(input_size, hidden_size, num_layers=num_layers, apply_tanh=apply_tanh),
         torch=lambda: TorchGruCellModel(input_size, hidden_size, num_layers=num_layers, apply_tanh=apply_tanh),
         inputs=(InputSpec((input_size,)), InputSpec((num_layers, hidden_size), low=0.0, high=0.0)),
