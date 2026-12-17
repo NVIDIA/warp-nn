@@ -115,6 +115,8 @@ class BatchNorm(Module):
         self.eps = eps
         self.momentum = momentum
         self.track_running_stats = track_running_stats
+        # cached batch statistics (the outputs are in the default group)
+        self._moments_cache = self.cache.group("moments")
         # create/register parameters
         self.weight = None
         self.bias = None
@@ -179,8 +181,8 @@ class BatchNorm(Module):
         input_view = contiguous(input).reshape(view_shape)
         # compute (and track) the batch statistics, or use the running estimates
         if self.training or not self.track_running_stats:
-            moments = self.cache.get(
-                ("moments", shape),
+            moments = self._moments_cache.get(
+                shape,
                 lambda: Moments(
                     self.num_features, count, centered=True, device=self.device, requires_grad=self.requires_grad
                 ),

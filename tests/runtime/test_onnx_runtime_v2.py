@@ -1317,6 +1317,31 @@ def test_gather_shape_indices_cuda_graph_capture(tmp_path, vector):
         np.testing.assert_array_equal(output.numpy(), expected)
 
 
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_gather_cache(tmp_path, device):
+    # constant indices are uploaded once (in their own group), and the gathered output (default group) is reused
+    _skip_if_unavailable(device)
+    inputs, indices = {"x": _uniform((4, 3, 2))}, np.array([2, 0], np.int64)
+    model = _make_model(
+        [helper.make_node("Gather", ["x", "indices"], ["output"], axis=1)],
+        inputs,
+        {"output": np.float32},
+        {"indices": indices},
+    )
+    runtime = _load(tmp_path, model, device)
+    (operation,) = runtime._operations
+    x = wp.array(inputs["x"], device=device)
+    output = runtime({"x": x})["output"]
+    assert runtime({"x": x})["output"].ptr == output.ptr
+    sub_cache = operation.cache
+    assert len(sub_cache.group("indices")) == 1
+    cached_output, cached_indices = sub_cache.values()  # the output (default group), then the indices
+    assert cached_output.ptr == output.ptr
+    assert sub_cache.group("indices").values() == [cached_indices]
+    (expected,) = ReferenceEvaluator(model).run(None, inputs)
+    np.testing.assert_array_equal(output.numpy(), expected)
+
+
 def test_rejects_scalar_shape_values_as_runtime_arrays(tmp_path):
     # unlike element-wise operands and Gather indices, a scalar computed from shapes (here a graph output) cannot be
     # read as a 1D array

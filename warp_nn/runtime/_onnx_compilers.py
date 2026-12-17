@@ -19,8 +19,10 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Callable, Iterable
 
+import functools
 import math
 from abc import ABC, abstractmethod
+from collections.abc import Hashable
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -456,9 +458,28 @@ class _GatherOperation(_CachedOperation):
     def modules(self) -> tuple[nn.Module, ...]:
         return ()
 
-    def _buffer(self, key: tuple, shape: tuple[int, ...], like: wp.array) -> wp.array:
-        return self.cache.get(
-            key, lambda: wp.empty(shape, dtype=like.dtype, device=like.device, requires_grad=self.requires_grad)
+    @functools.cached_property
+    def _view_cache(self) -> cache.CacheGroup:
+        # contiguous copies of the non-contiguous views selected by a scalar index, by shape
+        return self.cache.group("view")
+
+    @functools.cached_property
+    def _input_cache(self) -> cache.CacheGroup:
+        # contiguous copies of the non-contiguous inputs, by shape
+        return self.cache.group("input")
+
+    @functools.cached_property
+    def _indices_cache(self) -> cache.CacheGroup:
+        # uploaded constant (single entry) or host (per value) indices
+        return self.cache.group("indices")
+
+    def _buffer(
+        self, group: cache.CacheGroup, shape: tuple[int, ...], like: wp.array, key: Hashable | None = None
+    ) -> wp.array:
+        # array of the given shape, cached in the group by its shape (or by the given key)
+        return group.get(
+            shape if key is None else key,
+            lambda: wp.empty(shape, dtype=like.dtype, device=like.device, requires_grad=self.requires_grad),
         )
 
     def __call__(self, tensors: dict[str, wp.array]) -> None:
@@ -484,23 +505,26 @@ class _GatherOperation(_CachedOperation):
             key[axis] = slice(index, index + 1)
             output = input[tuple(key)]
             if not output.is_contiguous:
-                output = copy(output, self._buffer(("view", tuple(output.shape)), tuple(output.shape), input))
+                output = copy(output, self._buffer(self._view_cache, tuple(output.shape), input))
             tensors[self.node.outputs[0]] = output.reshape(output_shape)
             return
         if constant:
             # host indices are uploaded once per value (so that a prepared runtime remains capturable)
-            key = ("indices", values.dtype.str, values.shape, values.tobytes()) if self.host else ("indices",)
-            indices = self.cache.get(key, lambda: wp.array(np.ravel(values).astype(np.int64), device=input.device))
+            key = (values.dtype.str, values.shape, values.tobytes()) if self.host else "constant"
+            indices = self._indices_cache.get(
+                key, lambda: wp.array(np.ravel(values).astype(np.int64), device=input.device)
+            )
             index_shape = tuple(values.shape)
         else:
             runtime_indices = tensors[self.indices]
             index_shape = tuple(runtime_indices.shape)
             indices = runtime_indices.reshape((math.prod(index_shape),))
         if not input.is_contiguous:
-            input = copy(input, self._buffer(("input", shape), shape, input))
+            input = copy(input, self._buffer(self._input_cache, shape, input))
         outer, inner = math.prod(shape[:axis]), math.prod(shape[axis + 1 :])
         count = math.prod(index_shape)
-        output = self._buffer(("output", shape, index_shape), (outer, count, inner), input)
+        # the gathered outputs are in the default group, by input and index shapes
+        output = self._buffer(self.cache, (outer, count, inner), input, key=(shape, index_shape))
         wp.launch(
             gather_axis,
             dim=(outer, count, inner),

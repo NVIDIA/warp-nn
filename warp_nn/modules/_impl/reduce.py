@@ -314,6 +314,10 @@ class ReduceModule(Module):
         self.kernels.factory = functools.partial(
             create_reduce_kernels, reduction=reduction, finish=finish, dtypes=self._dtypes
         )
+        # cached launch plans, contiguous input copies and last input rows view (the outputs are in the default group)
+        self._input_cache = self.cache.group("input")
+        self._plan_cache = self.cache.group("plan")
+        self._view_cache = self.cache.group("view")
 
     @property
     def axes(self) -> tuple[int, ...] | None:
@@ -341,8 +345,8 @@ class ReduceModule(Module):
             raise ValueError(f"The input array is on device {input.device}, expected {self.device}")
         # the launch is planned once per input layout: planning costs several kernel launches of host time
         aligned = _aligned(input)
-        plan = self.cache.get(
-            ("plan", input.shape, input.strides, input.dtype, aligned), lambda: self._plan(input, aligned)
+        plan = self._plan_cache.get(
+            (input.shape, input.strides, input.dtype, aligned), lambda: self._plan(input, aligned)
         )
         if plan.buffer is not None:
             copy(input.transpose(plan.perm) if plan.perm is not None else input, plan.buffer)
@@ -350,7 +354,7 @@ class ReduceModule(Module):
         elif plan.view:
             # the last 2D view of the input rows is reused while the same array is passed (creating it costs host time),
             # kept in the module cache (cleared with it, and not reused while it is disabled)
-            last = self.cache.get("rows", dict)
+            last = self._view_cache.get("rows", dict)
             key = (input.ptr, input.shape, input.strides, input.dtype)
             if last.get("key") != key:
                 view = input.transpose(plan.perm) if plan.perm is not None else input
@@ -397,8 +401,8 @@ class ReduceModule(Module):
         view = input.transpose(perm) if perm is not None else input
         buffer = None
         if not view.is_contiguous:
-            buffer = self.cache.get(
-                ("input", tuple(view.shape), input.dtype),
+            buffer = self._input_cache.get(
+                (tuple(view.shape), input.dtype),
                 lambda: wp.empty(view.shape, dtype=input.dtype, device=self.device),
             )
             aligned = _aligned(buffer)
@@ -419,9 +423,7 @@ class ReduceModule(Module):
             kernel = self.kernels.select(config=self.config, key=("block", input.dtype))
             dim, block_dim = (rows,), reduce_block_dim(size, self.config.block_dim)
         buffer_rows = None if buffer is None else _rows_view(buffer, rows, cols, lanes)
-        output = self.cache.get(
-            ("output", rows, input.dtype), lambda: wp.empty(rows, dtype=input.dtype, device=self.device)
-        )
+        output = self.cache.get((rows, input.dtype), lambda: wp.empty(rows, dtype=input.dtype, device=self.device))
         return _Plan(
             kernel=kernel,
             dim=dim,

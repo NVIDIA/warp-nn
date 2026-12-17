@@ -13,6 +13,7 @@
   `Reshape` or `Expand`, or the indices of a `Gather` (`x[:, x.shape[1] - 1]`)
 - Fold the ONNX nodes whose inputs are all constants at load time, instead of rejecting them
 - Add the `weight_decay` and `decoupled_weight_decay` arguments to the `Adam` optimizer, and the `AdamW` optimizer
+- Add named groups to the modules' cache (`Cache.group`), to cache different kinds of data under the same keys
 
 ### Changed
 - Update the minimum required Warp version to 1.19.0

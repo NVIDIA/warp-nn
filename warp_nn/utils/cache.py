@@ -17,6 +17,7 @@
 
 The global cache is organized in sub-caches, one per owner. An owner acquires its sub-cache (see :py:func:`acquire`)
 when it is created, and fetches (or creates, on first access) its cached data through it (see :py:meth:`Cache.get`).
+Different kinds of data can be cached under the same keys in named groups of the sub-cache (see :py:meth:`Cache.group`).
 A sub-cache is released (and its data freed) when its owner is garbage-collected.
 
 The cache can be cleared (see :py:func:`clear`), and disabled (see :py:func:`set_enabled`).
@@ -31,7 +32,7 @@ import weakref
 from collections.abc import Callable, Hashable
 
 
-__all__ = ["Cache", "acquire", "clear", "is_enabled", "set_enabled"]
+__all__ = ["Cache", "CacheGroup", "acquire", "clear", "is_enabled", "set_enabled"]
 
 T = TypeVar("T")
 
@@ -40,11 +41,16 @@ _registry_lock = threading.Lock()  # serializes registrations (releases are lock
 _enabled: bool = True  # process-wide cache state
 
 
-class Cache:
-    def __init__(self) -> None:
-        """Sub-cache of the global cache, owned by a single object.
+class CacheGroup:
+    __slots__ = ("_entries",)
 
-        Instances are created by :py:func:`acquire`, and should not be instantiated directly.
+    def __init__(self) -> None:
+        """Group of cached data of a sub-cache, whose keys are independent of the other groups' keys.
+
+        A sub-cache (:py:class:`Cache`) is itself the default group, but its size (``len``), :py:meth:`values` and
+        :py:meth:`clear` also cover its named groups.
+
+        Instances are created by :py:meth:`Cache.group`, and should not be instantiated directly.
         """
         self._entries: dict[Hashable, Any] = {}
 
@@ -72,10 +78,14 @@ class Cache:
         """
         if not _enabled:
             return factory()
-        # created outside an except clause, so that the factory errors are not chained to a KeyError
-        if key not in self._entries:
-            self._entries[key] = factory()
-        return self._entries[key]
+        entries = self._entries
+        try:
+            return entries[key]
+        except KeyError:
+            pass
+        # created outside the except clause, so that the factory errors are not chained to the KeyError
+        value = entries[key] = factory()
+        return value
 
     def values(self) -> list[Any]:
         """Get the cached data.
@@ -92,8 +102,62 @@ class Cache:
         self._entries.pop(key, None)
 
     def clear(self) -> None:
-        """Remove all the cached data of the sub-cache."""
+        """Remove all the cached data of the group."""
         self._entries.clear()
+
+
+class Cache(CacheGroup):
+    __slots__ = ("_groups",)
+
+    def __init__(self) -> None:
+        """Sub-cache of the global cache, owned by a single object.
+
+        The sub-cache is itself the default group of its cached data: :py:meth:`get`, :py:meth:`pop` and ``in``
+        operate on the default group only. Other data (e.g. launch plans or scratch arrays, besides the outputs)
+        can be cached under the same keys in named groups (see :py:meth:`group`). The number of entries
+        (``len``), :py:meth:`values` and :py:meth:`clear` cover the default group and all the named groups.
+
+        Instances are created by :py:func:`acquire`, and should not be instantiated directly.
+        """
+        super().__init__()
+        self._groups: dict[str, CacheGroup] = {}
+
+    def __len__(self) -> int:
+        return len(self._entries) + sum(len(group) for group in list(self._groups.values()))
+
+    def group(self, name: str) -> CacheGroup:
+        """Get a named group of the sub-cache, creating it on first request.
+
+        The keys of a group are independent of the keys of the default group and of the other groups.
+        The group is valid for the lifetime of the sub-cache (clearing the sub-cache empties it, but keeps it),
+        so it can be fetched once (e.g. when the owner is created) and kept for fast access.
+
+        :param name: Name of the group (e.g. ``"plan"``).
+
+        :return: The group with the given name.
+        """
+        group = self._groups.get(name)
+        if group is None:
+            # atomic insertion: concurrent first requests get the same group (none is orphaned from clearing)
+            group = self._groups.setdefault(name, CacheGroup())
+        return group
+
+    def values(self) -> list[Any]:
+        """Get the cached data of the default group and of all the named groups.
+
+        :return: A list with the cached data of the default group, followed by that of the named groups
+            (in creation order of the groups), each in insertion order.
+        """
+        values = super().values()
+        for group in list(self._groups.values()):
+            values.extend(group.values())
+        return values
+
+    def clear(self) -> None:
+        """Remove all the cached data of the sub-cache (default and named groups, which stay valid)."""
+        super().clear()
+        for group in list(self._groups.values()):
+            group.clear()
 
 
 def acquire(owner: object) -> Cache:

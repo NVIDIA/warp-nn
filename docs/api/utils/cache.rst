@@ -8,6 +8,10 @@ The cached data lives in a global cache, organized in sub-caches (one per module
 when it is created, which is exposed via the module's ``cache`` property. A sub-cache is released (and its data freed)
 when the module is garbage-collected, and it is cleared when the module is moved to another device.
 
+The sub-cache is itself the default group of the cached data (e.g. the output arrays). Other kinds of data
+(e.g. launch plans or intermediate arrays) can be cached under the same keys in named groups of the sub-cache,
+without prefixing the keys to avoid collisions.
+
 Example
 -------
 
@@ -23,8 +27,12 @@ Example
     assert relu(input) is output  # the output array is cached
 
     # modules fetch (or create, on first access) their cached data through their sub-cache
-    buffer = relu.cache.get(("buffer", input.shape), lambda: wp.empty_like(input))
-    assert relu.cache.get(("buffer", input.shape), lambda: wp.empty_like(input)) is buffer
+    buffer = relu.cache.get(input.shape, lambda: wp.empty_like(input))
+    assert relu.cache.get(input.shape, lambda: wp.empty_like(input)) is buffer
+
+    # other data can be cached under the same keys in named groups of the sub-cache (fetched once, and kept)
+    scratch = relu.cache.group("scratch")
+    assert scratch.get(input.shape, lambda: wp.empty_like(input)) is not buffer
 
     # disable the cache process-wide (the data is created at every call)
     cache.set_enabled(False)
@@ -45,6 +53,11 @@ API
 ^^^
 
 .. autoclass:: warp_nn.utils.cache.Cache
+    :members:
+    :inherited-members:
+    :special-members: __contains__, __len__
+
+.. autoclass:: warp_nn.utils.cache.CacheGroup
     :members:
     :special-members: __contains__, __len__
 

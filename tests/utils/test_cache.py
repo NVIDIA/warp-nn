@@ -145,6 +145,147 @@ def test_set_enabled(capsys):
     del owner
 
 
+def test_groups(capsys):
+    sub_cache = cache.acquire(owner := Owner())
+    plans = sub_cache.group("plan")
+    assert isinstance(plans, cache.CacheGroup)
+    # the same name always gets the same group, and different names get different groups
+    assert sub_cache.group("plan") is plans
+    scratch = sub_cache.group("scratch")
+    assert scratch is not plans
+    # the same key holds different data in the default group and in each named group
+    output, plan, buffer = sub_cache.get("a", object), plans.get("a", object), scratch.get("a", object)
+    assert len({id(output), id(plan), id(buffer)}) == 3
+    assert sub_cache.get("a", object) is output and plans.get("a", object) is plan
+    # the sub-cache accessors operate on the default group only
+    plans.get("b", object)
+    assert "a" in sub_cache and "b" not in sub_cache and "b" in plans
+    assert len(plans) == 2 and len(scratch) == 1
+    # ... but its size and values cover all the groups (default group first, then groups in creation order)
+    assert len(sub_cache) == 4
+    assert sub_cache.values() == [output, plan, plans.get("b", object), buffer]
+    # a group's entries are removed independently of the other groups
+    plans.pop("a")
+    assert "a" not in plans and "a" in sub_cache and "a" in scratch
+    sub_cache.pop("a")
+    assert "a" not in sub_cache and "a" in scratch
+    plans.clear()
+    assert len(plans) == 0 and len(sub_cache) == 1
+    del owner
+
+
+def test_groups_get_factory_error(capsys):
+    plans = cache.acquire(owner := Owner()).group("plan")
+
+    def failing():
+        raise RuntimeError("factory")
+
+    # nothing is cached if the factory raises, and its error is not chained to the key lookup
+    with pytest.raises(RuntimeError) as info:
+        plans.get("a", failing)
+    assert "a" not in plans
+    assert info.value.__context__ is None
+    del owner
+
+
+def test_groups_clear(capsys):
+    owner = Owner()
+    sub_cache = cache.acquire(owner)
+    plans = sub_cache.group("plan")
+    sub_cache.get("a", object)
+    plan = plans.get("a", object)
+    # clearing the sub-cache empties its groups in place: groups fetched before remain valid
+    sub_cache.clear()
+    assert len(sub_cache) == 0 and len(plans) == 0
+    assert sub_cache.group("plan") is plans
+    assert plans.get("a", object) is not plan
+    assert len(sub_cache) == 1
+    # ... as does clearing the cache of the owner, or of all the owners
+    cache.clear(owner)
+    assert len(plans) == 0
+    plans.get("a", object)
+    cache.clear()
+    assert len(plans) == 0
+    del owner
+
+
+def test_groups_concurrent_creation(capsys):
+    sub_cache = cache.acquire(owner := Owner())
+    barrier = threading.Barrier(8)
+    groups = []
+
+    def request():
+        barrier.wait()
+        groups.append(sub_cache.group("plan"))
+
+    threads = [threading.Thread(target=request) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    # concurrent first requests get the same group
+    assert all(group is sub_cache.group("plan") for group in groups)
+    del owner
+
+
+@pytest.mark.parametrize("method", ["clear", "values", "__len__"])
+def test_groups_created_while_walking(capsys, monkeypatch, method):
+    # a group created (e.g. by another thread) while the groups are walked neither interrupts the walk nor skips groups
+    sub_cache = cache.acquire(owner := Owner())
+    first, second = sub_cache.group("first"), sub_cache.group("second")
+    values = [first.get("a", object), second.get("a", object)]
+    original = getattr(cache.CacheGroup, method)
+    created = []
+
+    def create_group_once(self):
+        if self is first and not created:
+            created.append(sub_cache.group("created"))
+        return original(self)
+
+    monkeypatch.setattr(cache.CacheGroup, method, create_group_once)
+    if method == "clear":
+        sub_cache.clear()
+        assert len(first) == 0
+        assert len(second) == 0
+    elif method == "values":
+        assert sub_cache.values() == values
+    else:
+        assert len(sub_cache) == 2
+    # the group was created during the walk
+    assert created == [sub_cache.group("created")]
+    del owner
+
+
+@pytest.mark.parametrize("module", [nn.ReduceMean(axes=(1,)), nn.BatchNorm(4)], ids=["reduce", "batch_norm"])
+def test_module_groups(capsys, module):
+    # modules keep their outputs in the default group, and other data (e.g. launch plans, statistics) in named groups
+    module = module.to("cpu")
+    input = wp.ones((3, 4), dtype=wp.float32, device="cpu")
+    module(input)
+    assert len(module.cache.values()) > len(module.cache._entries) > 0
+    # moving the module to another device empties its groups (kept by the module)
+    if not wp.is_cuda_available():
+        pytest.skip("CUDA is not available")
+    module.to("cuda")
+    assert len(module.cache) == 0
+    output = module(wp.ones((3, 4), dtype=wp.float32, device="cuda"))
+    assert output.device.is_cuda
+    assert all(value.device.is_cuda for value in module.cache.values() if isinstance(value, wp.array))
+
+
+def test_groups_set_enabled(capsys):
+    plans = cache.acquire(owner := Owner()).group("plan")
+    value = plans.get("a", object)
+    # while disabled, groups bypass the cached data as the default group does
+    cache.set_enabled(False)
+    assert plans.get("a", object) is not value
+    assert plans.get("b", object) is not plans.get("b", object)
+    assert "b" not in plans
+    cache.set_enabled(True)
+    assert plans.get("a", object) is value
+    del owner
+
+
 def test_module_cache(capsys):
     module = nn.ReLU().to("cpu")
     assert module.cache is cache.acquire(module)
