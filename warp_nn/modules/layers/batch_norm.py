@@ -115,8 +115,6 @@ class BatchNorm(Module):
         self.eps = eps
         self.momentum = momentum
         self.track_running_stats = track_running_stats
-        # cached batch statistics (the outputs are in the default group)
-        self._moments_cache = self.cache.group("moments")
         # create/register parameters
         self.weight = None
         self.bias = None
@@ -148,6 +146,9 @@ class BatchNorm(Module):
         # set default/initial values
         if initialize_parameters:
             self._initialize_parameters()
+        # runtime variables
+        self._output_cache = self.cache.group("output")
+        self._moments_cache = self.cache.group("moments")
 
     def _initialize_parameters(self):
         if self.weight:
@@ -175,7 +176,7 @@ class BatchNorm(Module):
         if self.training and count <= 1:
             raise ValueError(f"Expected more than 1 value per channel when training, got input shape {shape}")
         # cache output (and batch statistics, only allocated when used)
-        output = self.cache.get(
+        output = self._output_cache.get(
             shape, lambda: wp.empty(shape, dtype=wp.float32, device=self.device, requires_grad=self.requires_grad)
         )
         input_view = contiguous(input).reshape(view_shape)

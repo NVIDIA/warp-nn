@@ -161,6 +161,7 @@ class Conv1D(Module):
         if initialize_parameters:
             self._initialize_parameters()
         # runtime variables
+        self._output_cache = self.cache.group("output")
         self._kernel = _create_kernels(
             self.config,
             include_bias=bias,
@@ -207,7 +208,7 @@ class Conv1D(Module):
         shape = (input.shape[0], self.out_channels, out_signal_length)
         key = (shape, dtype)
         # cache output
-        output = self.cache.get(
+        output = self._output_cache.get(
             key, lambda: wp.empty(shape, dtype=dtype, device=self.device, requires_grad=self.requires_grad)
         )
         # launch kernel

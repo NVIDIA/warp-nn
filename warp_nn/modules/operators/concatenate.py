@@ -61,6 +61,7 @@ class Concatenate(Module):
         super().__init__(requires_grad=requires_grad)
         self._dim = int(dim)
         # runtime variables
+        self._output_cache = self.cache.group("output")
         self.kernels.factory = functools.partial(_create_kernels, function=_create_function())
 
     @property
@@ -105,7 +106,7 @@ class Concatenate(Module):
         # raise TypeError if the input arrays are not supported
         self.kernels.select(config=self.config.adapt(shape, self.device), key=(ndim, dtype))
         # cache output
-        output = self.cache.get(
+        output = self._output_cache.get(
             key,
             lambda: wp.empty(
                 output_shape,

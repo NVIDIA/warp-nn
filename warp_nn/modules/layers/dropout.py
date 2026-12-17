@@ -79,6 +79,7 @@ class Dropout(Module):
             raise ValueError(f"The dropout probability must be in the interval [0, 1], got {p}")
         self._p = p
         # runtime variables
+        self._output_cache = self.cache.group("output")
         self._seed = wp.array([np.random.randint(0, 2**32, dtype=np.uint32)], dtype=wp.uint32, device=self.device)
 
     @property
@@ -120,7 +121,7 @@ class Dropout(Module):
         shape = tuple(input.shape)
         key = (shape, dtype)
         # cache output and mask
-        output, output_view, mask = self.cache.get(key, lambda: self._allocate_output(shape, dtype))
+        output, output_view, mask = self._output_cache.get(key, lambda: self._allocate_output(shape, dtype))
         # launch kernels
         scale = 0.0 if self._p == 1.0 else 1.0 / (1.0 - self._p)
         wp.launch(

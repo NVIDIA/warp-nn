@@ -70,6 +70,8 @@ class Reparameterize(nn.Module):
         """
         super().__init__()
         self._seed = seed
+        # runtime variables
+        self._output_cache = self.cache.group("output")
 
     def __call__(self, mean, logvar):
         """Forward pass of the reparameterization module."""
@@ -77,7 +79,9 @@ class Reparameterize(nn.Module):
         shape = mean.shape
         key = (shape, dtype)
         # cache output
-        output = self.cache.get(key, lambda: wp.empty(shape, dtype=dtype, device=self.device, requires_grad=True))
+        output = self._output_cache.get(
+            key, lambda: wp.empty(shape, dtype=dtype, device=self.device, requires_grad=True)
+        )
         # launch kernel
         self._seed += 1
         wp.launch(_reparameterize_kernel, dim=shape, inputs=[mean, logvar, self._seed, output], device=self.device)

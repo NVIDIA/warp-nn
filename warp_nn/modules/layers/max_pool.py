@@ -45,6 +45,8 @@ class _MaxPool(Module):
         validate_arguments(
             kernel_size=self.kernel_size, stride=self.stride, padding=self.padding, dilation=self.dilation
         )
+        # runtime variables
+        self._output_cache = self.cache.group("output")
 
     def _allocate_output(
         self, shape: tuple[int, ...], view_prefix: tuple[int, ...]
@@ -72,7 +74,7 @@ class _MaxPool(Module):
         # 4D views of the input and output arrays (1D pooling uses a height of 1)
         view_prefix = (1,) * (2 - spatial_dims)
         # cache output and indices
-        output, output_view, indices = self.cache.get(shape, lambda: self._allocate_output(shape, view_prefix))
+        output, output_view, indices = self._output_cache.get(shape, lambda: self._allocate_output(shape, view_prefix))
         # launch kernels
         input_view = contiguous(input).reshape(shape[:2] + view_prefix + shape[2:])
         wp.launch(

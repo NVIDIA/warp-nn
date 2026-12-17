@@ -8,9 +8,9 @@ The cached data lives in a global cache, organized in sub-caches (one per module
 when it is created, which is exposed via the module's ``cache`` property. A sub-cache is released (and its data freed)
 when the module is garbage-collected, and it is cleared when the module is moved to another device.
 
-The sub-cache is itself the default group of the cached data (e.g. the output arrays). Other kinds of data
-(e.g. launch plans or intermediate arrays) can be cached under the same keys in named groups of the sub-cache,
-without prefixing the keys to avoid collisions.
+The sub-cache is itself the default group of the cached data. Different kinds of data can be cached under the same
+keys in named groups of the sub-cache, without prefixing the keys to avoid collisions: e.g. modules cache their output
+arrays in the ``"output"`` group, and other data (e.g. launch plans or intermediate arrays) in other groups.
 
 Example
 -------
@@ -24,9 +24,10 @@ Example
     relu = nn.ReLU()
     input = wp.ones((2, 4), dtype=wp.float32)
     output = relu(input)
-    assert relu(input) is output  # the output array is cached
+    assert relu(input) is output  # the output array is cached (in the "output" group of the sub-cache)
+    assert relu.cache.group("output").values() == [output]
 
-    # modules fetch (or create, on first access) their cached data through their sub-cache
+    # data is fetched (or created, on first access) through the sub-cache (the default group)
     buffer = relu.cache.get(input.shape, lambda: wp.empty_like(input))
     assert relu.cache.get(input.shape, lambda: wp.empty_like(input)) is buffer
 

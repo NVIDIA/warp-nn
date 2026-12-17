@@ -64,6 +64,7 @@ class _ElementwiseModule(Module):
         self._signatures = signatures
         self._record_tape: bool = differentiable
         # runtime variables
+        self._output_cache = self.cache.group("output")
         self.kernels.factory = functools.partial(
             create_elementwise_kernels,
             function=(lambda dtype: function) if isinstance(function, wp.Function) else function,
@@ -114,7 +115,7 @@ class _ElementwiseModule(Module):
         kernel = self.kernels.select(config=config, key=(len(shape), dtype))
         # cache output
         output_dtype = signature[-1]
-        output = self.cache.get(
+        output = self._output_cache.get(
             (shape, output_dtype),
             lambda: wp.empty(shape, dtype=output_dtype, device=device, requires_grad=self.requires_grad),
         )

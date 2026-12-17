@@ -160,6 +160,7 @@ class LSTM(Module):
         if initialize_parameters:
             self._initialize_parameters()
         # runtime variables
+        self._output_cache = self.cache.group("output")
         self.kernels.factory = functools.partial(
             _create_kernels,
             include_bias=bias,
@@ -232,7 +233,7 @@ class LSTM(Module):
         key = (tuple(input.shape), dtype)
         # cache outputs (of each layer), cell states (of each layer, direction and time step),
         # final hidden and cell states and (default) initial hidden and cell states
-        outputs, cells, output_hidden, initial_hidden = self.cache.get(
+        outputs, cells, output_hidden, initial_hidden = self._output_cache.get(
             key, lambda: self._allocate_output(input.shape[:2], hidden_shape, dtype)
         )
         if hidden is None:

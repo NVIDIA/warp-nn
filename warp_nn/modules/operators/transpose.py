@@ -54,6 +54,8 @@ class Transpose(Module):
         self._dims = None if dims is None else tuple(int(dim) for dim in dims)
         if self._dims is not None and len(set(self._dims)) != len(self._dims):
             raise ValueError(f"The dimensions {self._dims} contain duplicated values")
+        # runtime variables
+        self._output_cache = self.cache.group("output")
 
     @property
     def dims(self) -> tuple[int, ...] | None:
@@ -98,7 +100,7 @@ class Transpose(Module):
         if input.is_contiguous and (input.size == 0 or moved == sorted(moved)):
             return input.reshape(output_shape)
         # cache output
-        output = self.cache.get(
+        output = self._output_cache.get(
             (output_shape, dtype),
             lambda: wp.empty(
                 output_shape,

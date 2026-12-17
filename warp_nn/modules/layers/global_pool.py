@@ -44,6 +44,8 @@ class GlobalAvgPool(Module):
         :param requires_grad: Whether the cached output arrays of the module require gradients.
         """
         super().__init__(requires_grad=requires_grad)
+        # runtime variables
+        self._output_cache = self.cache.group("output")
 
     def _allocate_output(self, shape: tuple[int, ...]) -> tuple[wp.array, wp.array]:
         """Allocate the output array and its 4D view, for the given input shape."""
@@ -66,7 +68,7 @@ class GlobalAvgPool(Module):
         """
         shape, view_shape, kernel_size = _check_input(input)
         # cache output
-        output, output_view = self.cache.get(shape, lambda: self._allocate_output(shape))
+        output, output_view = self._output_cache.get(shape, lambda: self._allocate_output(shape))
         # launch kernel
         wp.launch(
             avg_pool_kernel,
@@ -88,6 +90,8 @@ class GlobalMaxPool(Module):
         :param requires_grad: Whether the cached output arrays of the module require gradients.
         """
         super().__init__(requires_grad=requires_grad)
+        # runtime variables
+        self._output_cache = self.cache.group("output")
 
     def _allocate_output(self, shape: tuple[int, ...]) -> tuple[wp.array, wp.array, wp.array]:
         """Allocate the output array, its 4D view and the indices array, for the given input shape."""
@@ -111,7 +115,7 @@ class GlobalMaxPool(Module):
         """
         shape, view_shape, kernel_size = _check_input(input)
         # cache output and indices
-        output, output_view, indices = self.cache.get(shape, lambda: self._allocate_output(shape))
+        output, output_view, indices = self._output_cache.get(shape, lambda: self._allocate_output(shape))
         # launch kernels
         input_view = contiguous(input).reshape(view_shape)
         wp.launch(

@@ -258,11 +258,12 @@ def test_groups_created_while_walking(capsys, monkeypatch, method):
 
 @pytest.mark.parametrize("module", [nn.ReduceMean(axes=(1,)), nn.BatchNorm(4)], ids=["reduce", "batch_norm"])
 def test_module_groups(capsys, module):
-    # modules keep their outputs in the default group, and other data (e.g. launch plans, statistics) in named groups
+    # modules keep their outputs in the "output" group, and other data (e.g. launch plans, statistics) in other groups
     module = module.to("cpu")
     input = wp.ones((3, 4), dtype=wp.float32, device="cpu")
     module(input)
-    assert len(module.cache.values()) > len(module.cache._entries) > 0
+    assert len(module.cache.values()) > len(module.cache.group("output")) > 0
+    assert len(module.cache._entries) == 0  # nothing in the default group
     # moving the module to another device empties its groups (kept by the module)
     if not wp.is_cuda_available():
         pytest.skip("CUDA is not available")
@@ -296,7 +297,7 @@ def test_module_cache(capsys):
     input = wp.ones((2, 4), dtype=wp.float32, device="cpu")
     output = module(input)
     assert module(input) is output
-    assert module.cache.values() == [output]
+    assert module.cache.group("output").values() == [output]
     # disabling the cache allocates a new output array at every call
     cache.set_enabled(False)
     uncached = module(input)

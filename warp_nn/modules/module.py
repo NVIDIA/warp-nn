@@ -172,7 +172,7 @@ class Module(ABC):
     def cache(self) -> cache.Cache:
         """Sub-cache of the module in the global cache (see :py:mod:`~warp_nn.utils.cache`).
 
-        It holds the data cached by the module (e.g. the output arrays of the forward pass),
+        It holds the data cached by the module (e.g. the output arrays of the forward pass, in the ``"output"`` group),
         which is cleared when the module is moved to another device.
         """
         return self._cache

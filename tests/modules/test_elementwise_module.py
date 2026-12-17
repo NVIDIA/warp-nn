@@ -193,7 +193,7 @@ def test_cached_output(capsys, cls):
     output = module(*inputs)
     assert module(*inputs) is output
     # only the output array is cached (not the view that the kernels store into)
-    assert module.cache.values() == [output]
+    assert module.cache.group("output").values() == [output]
 
 
 @pytest.mark.parametrize("cls", [Double, Subtract])

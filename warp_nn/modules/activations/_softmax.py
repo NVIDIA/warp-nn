@@ -82,6 +82,7 @@ class SoftmaxBase(Module):
         super().__init__(requires_grad=requires_grad)
         self._dim = dim
         # runtime variables
+        self._output_cache = self.cache.group("output")
         self._output_kernels = output_kernels
 
     @property
@@ -122,7 +123,7 @@ class SoftmaxBase(Module):
         view_shape = (math.prod(shape[:dim]), shape[dim], math.prod(shape[dim + 1 :]))
         key = (shape, dtype)
         # cache output and intermediate arrays
-        output, output_view, maximum, total = self.cache.get(
+        output, output_view, maximum, total = self._output_cache.get(
             key, lambda: self._allocate_output(shape, view_shape, dtype)
         )
         if output.size == 0:

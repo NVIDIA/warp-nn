@@ -109,6 +109,8 @@ class GroupNorm(Module):
         # set default/initial values
         if initialize_parameters:
             self._initialize_parameters()
+        # runtime variables
+        self._output_cache = self.cache.group("output")
 
     def _initialize_parameters(self):
         if self.weight:
@@ -135,7 +137,7 @@ class GroupNorm(Module):
         rows = batch_size * self.num_groups
         group_size = self.num_channels // self.num_groups
         # cache output and statistics
-        output, moments = self.cache.get(
+        output, moments = self._output_cache.get(
             shape,
             lambda: (
                 wp.empty(shape, dtype=wp.float32, device=self.device, requires_grad=self.requires_grad),

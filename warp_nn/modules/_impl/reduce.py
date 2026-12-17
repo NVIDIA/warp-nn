@@ -314,7 +314,8 @@ class ReduceModule(Module):
         self.kernels.factory = functools.partial(
             create_reduce_kernels, reduction=reduction, finish=finish, dtypes=self._dtypes
         )
-        # cached launch plans, contiguous input copies and last input rows view (the outputs are in the default group)
+        # runtime variables
+        self._output_cache = self.cache.group("output")
         self._input_cache = self.cache.group("input")
         self._plan_cache = self.cache.group("plan")
         self._view_cache = self.cache.group("view")
@@ -423,7 +424,9 @@ class ReduceModule(Module):
             kernel = self.kernels.select(config=self.config, key=("block", input.dtype))
             dim, block_dim = (rows,), reduce_block_dim(size, self.config.block_dim)
         buffer_rows = None if buffer is None else _rows_view(buffer, rows, cols, lanes)
-        output = self.cache.get((rows, input.dtype), lambda: wp.empty(rows, dtype=input.dtype, device=self.device))
+        output = self._output_cache.get(
+            (rows, input.dtype), lambda: wp.empty(rows, dtype=input.dtype, device=self.device)
+        )
         return _Plan(
             kernel=kernel,
             dim=dim,

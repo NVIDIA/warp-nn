@@ -223,6 +223,11 @@ def test_cache(capsys, modules: list[nn.Module]):
     module = nn.ReLU().to("cpu")
     output = module(wp.ones((2, 4), dtype=wp.float32, device="cpu"))
     assert len(module.cache) == 1
+    # ... in the output group of the sub-cache (not in the default group)
+    assert module.cache.group("output").values() == [output]
+    key = (output.shape, output.dtype)
+    assert key in module.cache.group("output")
+    assert key not in module.cache
     module.to("cpu")
     assert module(wp.ones((2, 4), dtype=wp.float32, device="cpu")) is output
     # ... and dropped when moving the module to another device

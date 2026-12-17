@@ -45,6 +45,8 @@ class _AvgPool(Module):
         validate_arguments(
             kernel_size=self.kernel_size, stride=self.stride, padding=self.padding, dilation=(1,) * spatial_dims
         )
+        # runtime variables
+        self._output_cache = self.cache.group("output")
 
     def _allocate_output(self, shape: tuple[int, ...], view_prefix: tuple[int, ...]) -> tuple[wp.array, wp.array]:
         """Allocate the output array and its 4D view, for the given input shape."""
@@ -68,7 +70,7 @@ class _AvgPool(Module):
         # 4D views of the input and output arrays (1D pooling uses a height of 1)
         view_prefix = (1,) * (2 - spatial_dims)
         # cache output
-        output, output_view = self.cache.get(shape, lambda: self._allocate_output(shape, view_prefix))
+        output, output_view = self._output_cache.get(shape, lambda: self._allocate_output(shape, view_prefix))
         # launch kernel
         wp.launch(
             avg_pool_kernel,

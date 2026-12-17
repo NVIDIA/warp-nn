@@ -113,7 +113,7 @@ class Cache(CacheGroup):
         """Sub-cache of the global cache, owned by a single object.
 
         The sub-cache is itself the default group of its cached data: :py:meth:`get`, :py:meth:`pop` and ``in``
-        operate on the default group only. Other data (e.g. launch plans or scratch arrays, besides the outputs)
+        operate on the default group only. Other data (e.g. the output arrays, launch plans or scratch arrays)
         can be cached under the same keys in named groups (see :py:meth:`group`). The number of entries
         (``len``), :py:meth:`values` and :py:meth:`clear` cover the default group and all the named groups.
 

@@ -104,6 +104,8 @@ class LayerNorm(Module):
         # set default/initial values
         if initialize_parameters:
             self._initialize_parameters()
+        # runtime variables
+        self._output_cache = self.cache.group("output")
 
     def _initialize_parameters(self):
         if self.weight:
@@ -129,7 +131,7 @@ class LayerNorm(Module):
         features = math.prod(self.normalized_shape)
         rows = math.prod(shape) // features
         # cache output and statistics
-        output, moments = self.cache.get(
+        output, moments = self._output_cache.get(
             shape,
             lambda: (
                 wp.empty(shape, dtype=wp.float32, device=self.device, requires_grad=self.requires_grad),
