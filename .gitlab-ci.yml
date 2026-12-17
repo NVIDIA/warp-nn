@@ -17,6 +17,9 @@ include:
   - project: "omniverse/devplat/gitlab/templates/common/compliance"
     file: "modules/omniverse-repo-compliance.gitlab-ci.yml"
     ref: v1_latest
+  - project: "omniverse/devplat/gitlab/templates/runners"
+    file: "modules/include.yml"
+    ref: v3_latest
 
 workflow:
   auto_cancel:
@@ -70,11 +73,10 @@ osec:sonarqube:
 
 # Build documentation
 build-docs:
+  extends: .ipp_lnx_x86_64_cpu_small
   stage: build
   interruptible: true
   image: python:${PYTHON_VERSION}
-  tags:
-    - os/linux
   before_script:
     - pip install --upgrade pip
     - pip install -e .[docs]
@@ -102,6 +104,7 @@ build-docs:
 # When adding a job for a folder, also add the folder to the --ignore options of the "other" job (otherwise its tests
 # run twice). PYTEST_ARGS is expanded unquoted by the shell, so it may hold several arguments.
 test-pytest:
+  extends: .ipp_lnx_x86_64_gpu
   stage: test
   needs: []
   interruptible: true
@@ -113,8 +116,6 @@ test-pytest:
       - stuck_or_timeout_failure
       - runner_system_failure
   image: python:${PYTHON_VERSION}
-  tags:
-    - os/linux
   parallel:
     matrix:
       - TEST_SUITE: modules-activations
@@ -134,7 +135,20 @@ test-pytest:
   variables:
     # one coverage data file per job, combined by the coverage-report job
     COVERAGE_FILE: .coverage.${TEST_SUITE}
+    # maximum lifetime (seconds) of the runner pod: keep it above the job timeout (it also covers pod scheduling,
+    # image pull and artifacts upload), otherwise the pod is killed before the job times out and uploads its reports
+    IPP_RUNNER_EXECUTION_DURATION: "2700"  # timeout (30m) + 15m
+    # smaller pod than the GPU template's default: enough for these tests (single-process pytest) and
+    # leaves the node resources to other jobs (request = limit, as in the template)
+    IPP_RUNNER_CPU_REQUEST: "8"
+    IPP_RUNNER_CPU_LIMIT: "8"
+    IPP_RUNNER_MEMORY_REQUEST: "32Gi"
+    IPP_RUNNER_MEMORY_LIMIT: "32Gi"
+    # the pod may see all the node cores: cap the OpenMP threads (PyTorch intra-op, BLAS) at the CPU limit
+    # (keep them in sync) to avoid throttling
+    OMP_NUM_THREADS: "8"
   before_script:
+    - nvidia-smi
     - pip install --upgrade pip
     - python -m pip install --quiet torch
     - pip install -e .[tests]
@@ -158,12 +172,11 @@ test-pytest:
 
 # Test documentation build
 test-docs:
+  extends: .ipp_lnx_x86_64_cpu_small
   stage: test
   needs: []
   interruptible: true
   image: python:${PYTHON_VERSION}
-  tags:
-    - os/linux
   before_script:
     - pip install --upgrade pip
     - pip install -e .[docs]
@@ -181,6 +194,7 @@ test-docs:
 # Combine the coverage of the test-pytest jobs and report the total coverage (in the MR) and the Cobertura report
 # (for the MR diff). It runs even if some tests failed, as long as all the jobs uploaded their coverage data
 coverage-report:
+  extends: .ipp_lnx_x86_64_cpu_micro
   stage: coverage
   needs:
     - job: test-pytest
@@ -188,8 +202,6 @@ coverage-report:
   when: always
   interruptible: true
   image: python:${PYTHON_VERSION}
-  tags:
-    - os/linux
   before_script:
     # toml: reads the coverage configuration from pyproject.toml (Python < 3.11)
     - pip install --quiet "coverage[toml]>=7.10"
@@ -323,17 +335,19 @@ coverage-report:
 
 # Base of the benchmark jobs: each job sets the execution mode (BENCHMARK_ARGS) and its own output directory
 .benchmark-modules:
+  extends: .ipp_lnx_x86_64_gpu
   stage: benchmark
   needs: []
   interruptible: true
   allow_failure: true
   timeout: 2h
   image: python:${PYTHON_VERSION}
-  tags:
-    - os/linux
   variables:
     BENCHMARK_BASELINE_REF: develop
     BENCHMARK_ARGS: ""
+    # maximum lifetime (seconds) of the runner pod: keep it above the job timeout (it also covers pod scheduling,
+    # image pull and artifacts upload), otherwise the pod is killed before the job times out and uploads its reports
+    IPP_RUNNER_EXECUTION_DURATION: "8100"  # timeout (2h) + 15m
   before_script:
     - nvidia-smi
     - pip install --upgrade pip
@@ -503,11 +517,10 @@ benchmark-optimizers-cuda-graph:
 
 # Publish Python wheel to package repository
 python-publish-wheel:
+  extends: .ipp_lnx_x86_64_cpu_small
   stage: deploy
   needs: []
   image: python:${PYTHON_VERSION}
-  tags:
-    - os/linux
   before_script:
     - pip install --quiet --upgrade pip build twine
   script:
@@ -522,10 +535,9 @@ python-publish-wheel:
 
 # Deploy documentation to GitLab Pages
 pages:
+  extends: .ipp_lnx_x86_64_cpu_micro
   stage: deploy
   image: alpine:latest
-  tags:
-    - os/linux
   needs:
     - build-docs
   script:
