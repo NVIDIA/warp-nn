@@ -32,7 +32,7 @@ import warp as wp
 
 from warp_nn.modules._impl.kernel_factory import FLOAT_DTYPES, create_elementwise_kernels, is_differentiable
 from warp_nn.modules.module import Module
-from warp_nn.utils import resolve_dim
+from warp_nn.utils import KernelLauncher, resolve_dim
 
 
 class _ElementwiseModule(Module):
@@ -65,6 +65,7 @@ class _ElementwiseModule(Module):
         self._record_tape: bool = differentiable
         # runtime variables
         self._output_cache = self.cache.group("output")
+        self._launch_cache = self.cache.group("launch")
         self.kernels.factory = functools.partial(
             create_elementwise_kernels,
             function=(lambda dtype: function) if isinstance(function, wp.Function) else function,
@@ -111,25 +112,31 @@ class _ElementwiseModule(Module):
                 raise ValueError(f"The input arrays must have the same shape (got {shape} and {input.shape})")
             if input.device is not device and input.device != device:
                 raise ValueError(f"The input array is on device {input.device}, expected {device}")
-        config = self.config.adapt(shape, device)
-        kernel = self.kernels.select(config=config, key=(len(shape), dtype))
-        # cache output
+        # cache launcher and output
         output_dtype = signature[-1]
+        launcher = self._launch_cache.get((shape, dtype), lambda: self._launcher(shape, dtype))
         output = self._output_cache.get(
             (shape, output_dtype),
             lambda: wp.empty(shape, dtype=output_dtype, device=device, requires_grad=self.requires_grad),
         )
         # launch kernel (Boolean outputs are stored into their uint8 view)
-        wp.launch_tiled(
-            kernel,
-            dim=resolve_dim(config=config, shape=shape, tiled=True),
-            inputs=list(inputs),
-            outputs=[output.view(wp.uint8) if output_dtype is wp.bool else output],
-            device=device,
-            block_dim=config.block_dim,
+        launcher(
+            inputs=inputs,
+            outputs=(output.view(wp.uint8) if output_dtype is wp.bool else output,),
             record_tape=self._record_tape,
         )
         return output
+
+    def _launcher(self, shape: tuple[int, ...], dtype: type) -> KernelLauncher:
+        # the module's configuration adapted to the input shape (on the module's device) selects the kernel
+        config = self.config.adapt(shape, self.device)
+        return KernelLauncher(
+            self.kernels.select(config=config, key=(len(shape), dtype)),
+            dim=resolve_dim(config=config, shape=shape, tiled=True),
+            device=self.device,
+            block_dim=config.block_dim,
+            tiled=True,
+        )
 
 
 class UnaryModule(_ElementwiseModule):

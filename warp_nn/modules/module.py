@@ -64,7 +64,9 @@ class Kernels:
         It is a function that creates the kernels for a kernel configuration, called as ``factory(config=config)``
         (bind its other arguments with :py:func:`functools.partial`). It should create them in unique Warp modules
         (``@wp.kernel(module="unique")``), so that the kernels of each configuration compile on their own.
-        Setting it discards the kernels created by the previous factory (if any). Once set, it cannot be unset.
+        Setting it discards the kernels created by the previous factory (if any), but not the launches kept in the
+        module's cache (see :py:class:`~warp_nn.utils.launch.KernelLauncher`): set it before launching kernels
+        (e.g. in the constructor), or clear the module's cache. Once set, it cannot be unset.
 
         :raises TypeError: If the factory set is not callable.
         """
@@ -172,8 +174,9 @@ class Module(ABC):
     def cache(self) -> cache.Cache:
         """Sub-cache of the module in the global cache (see :py:mod:`~warp_nn.utils.cache`).
 
-        It holds the data cached by the module (e.g. the output arrays of the forward pass, in the ``"output"`` group),
-        which is cleared when the module is moved to another device.
+        It holds the data cached by the module, e.g. the output arrays of the forward pass (in the ``"output"`` group)
+        and its kernel launchers (in the ``"launch"`` group), which reference the arguments of their last
+        launch (e.g. the input arrays). It is cleared when the module is moved to another device.
         """
         return self._cache
 

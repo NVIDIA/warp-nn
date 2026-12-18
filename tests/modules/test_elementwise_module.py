@@ -30,7 +30,7 @@ from warp_nn.modules._impl.kernel_factory import (
     define_tiled_kernels,
     is_differentiable,
 )
-from warp_nn.utils import get_kernel_config
+from warp_nn.utils import cache, get_kernel_config
 
 from ..utilities import is_device_available
 
@@ -192,8 +192,47 @@ def test_cached_output(capsys, cls):
     inputs = [wp.array(_sample((4, 3), wp.float32, seed)) for seed in range(module._num_inputs)]
     output = module(*inputs)
     assert module(*inputs) is output
-    # only the output array is cached (not the view that the kernels store into)
+    # only the output array is cached (not the view that the kernels store into), with the recorded launch
     assert module.cache.group("output").values() == [output]
+    assert len(module.cache.group("launch")) == 1 and len(module.cache) == 2
+
+
+@pytest.mark.parametrize("cls", [Double, Subtract, Greater])
+def test_kernel_launcher(capsys, cls):
+    # the launch is replayed with the arrays of each call
+    module = cls()
+    num_inputs = module._num_inputs
+    function = {Double: lambda x: x + x, Subtract: lambda a, b: a - b, Greater: lambda a, b: a > b}[cls]
+    for seed in range(3):
+        samples = [_sample((4, 3), wp.float32, seed + index) for index in range(num_inputs)]
+        output = module(*[wp.array(sample) for sample in samples])
+        np.testing.assert_array_equal(output.numpy(), function(*samples))
+    assert len(module.cache) == 2  # one output and one launch, for all the calls
+
+
+@pytest.mark.parametrize("cls", [Double, Greater])
+def test_cache_disabled(capsys, monkeypatch, cls):
+    # a new launcher (recording its launch) and output array at every call
+    records = []
+    original = wp.launch_tiled
+
+    def launch_tiled(*args, **kwargs):
+        records.append(kwargs.get("record_cmd", False))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(wp, "launch_tiled", launch_tiled)
+    module = cls()
+    function = {Double: lambda x: x + x, Greater: lambda a, b: a > b}[cls]
+    samples = [_sample((4, 3), wp.float32, seed) for seed in range(module._num_inputs)]
+    cache.set_enabled(False)
+    try:
+        outputs = [module(*[wp.array(sample) for sample in samples]) for _ in range(2)]
+    finally:
+        cache.set_enabled(True)
+    assert outputs[0] is not outputs[1] and len(module.cache) == 0
+    assert records == [True, True]
+    for output in outputs:
+        np.testing.assert_array_equal(output.numpy(), function(*samples))
 
 
 @pytest.mark.parametrize("cls", [Double, Subtract])
@@ -248,13 +287,16 @@ def test_backward(capsys):
 
 @pytest.mark.parametrize("cls", [Double, Subtract, Greater])
 def test_unsupported_input(capsys, cls):
-    num_inputs = cls()._num_inputs
+    module = cls()
+    num_inputs = module._num_inputs
     # data type (the supported data types are listed)
     with pytest.raises(TypeError, match=r"Unsupported input: 1D arrays of int32 \(supported: .*float32"):
-        cls()(*[wp.zeros(4, dtype=wp.int32) for _ in range(num_inputs)])
+        module(*[wp.zeros(4, dtype=wp.int32) for _ in range(num_inputs)])
     # number of dimensions
     with pytest.raises(TypeError, match="Unsupported input: 4D arrays of float32"):
-        cls()(*[wp.zeros((1, 2, 3, 4), dtype=wp.float32) for _ in range(num_inputs)])
+        module(*[wp.zeros((1, 2, 3, 4), dtype=wp.float32) for _ in range(num_inputs)])
+    # reported before caching anything (e.g. the output array)
+    assert len(module.cache) == 0
 
 
 def test_mismatched_inputs(capsys):

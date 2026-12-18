@@ -222,7 +222,7 @@ def test_cache(capsys, modules: list[nn.Module]):
     # the arrays cached by a forward pass are kept when moving the module to the same device
     module = nn.ReLU().to("cpu")
     output = module(wp.ones((2, 4), dtype=wp.float32, device="cpu"))
-    assert len(module.cache) == 1
+    assert len(module.cache) == 2  # the output array and the recorded launch
     # ... in the output group of the sub-cache (not in the default group)
     assert module.cache.group("output").values() == [output]
     key = (output.shape, output.dtype)
