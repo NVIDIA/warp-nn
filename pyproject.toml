@@ -13,12 +13,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "warp-nn"
 version = "0.5.0"
 requires-python = ">=3.10"
 description = "Neural network library for NVIDIA Warp"
-license = { text = "Apache-2.0" }
+license = "Apache-2.0"
 readme = "README.md"
 authors = [
   {name = "NVIDIA Corporation"},
