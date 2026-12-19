@@ -38,6 +38,8 @@ import numpy as np
 import warp as wp
 
 from warp_nn.runtime._onnx_compilers import COMPILERS, CompilationContext, compile_on_host
+from warp_nn.runtime._small_mlp import launch_mlp, match_mlp
+from warp_nn.utils.config import _is_recording
 from warp_nn.utils.device import parse_device
 
 
@@ -314,6 +316,11 @@ class OnnxRuntime:
             }
             operations.extend(context.pending)
         self._operations = tuple(operations)
+        self._mlp = (
+            match_mlp(self._operations, self._inputs, self._outputs)
+            if self._device.is_cuda and self._device.arch == 80
+            else None
+        )
 
         # upload the constants read at runtime (including the constant graph outputs)
         self._constant_tensors = {}
@@ -551,6 +558,10 @@ class OnnxRuntime:
             True
         """
         self._validate_inputs(inputs)
+        if self._mlp is not None and not _is_recording():
+            x = inputs[self._inputs[0].name]
+            if x.dtype == wp.float32 and x.ndim == 2 and x.shape[1] == self._mlp[0].in_features and x.shape[0] > 0:
+                return {self._outputs[0].name: launch_mlp(x, *self._mlp)}
         tensors = {**self._constant_tensors, **inputs}
         for operation in self._operations:
             operation(tensors)
