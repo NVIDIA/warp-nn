@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import pytest
+import warnings
 
 import dataclasses
 import functools
@@ -76,30 +77,13 @@ def test_adapt_tile_elementwise(capsys, shape, expected):
 @pytest.mark.parametrize(
     "shape, expected",
     [
-        # not grown: the configured rows (16), with enough blocks for the configured 4 elements per thread
-        ((65536, 8), ((16, 8), 32)),
-        ((65536, 32), ((16, 32), 128)),
-        # not grown nor shrunk: as without gradients
-        ((65536, 256), ((16, 64), 256)),
-        ((1024, 64), ((16, 8), 32)),
-        ((64, 128), ((16, 8), 128)),
+        ((65536, 8), ((64, 8), 32)),
+        ((65536, 64), ((16, 64), 64)),
+        ((64, 8), ((16, 8), 128)),
     ],
 )
-def test_adapt_tile_matmul_backward(capsys, shape, expected):
-    assert _adapt_tile((16, 64), 256, shape, NUM_SMS, policy=AdaptationPolicy.MATMUL, backward=True) == expected
-
-
-@pytest.mark.parametrize(
-    "shape, backward, expected",
-    [
-        ((65536, 8), False, ((64, 8), 32)),
-        ((65536, 64), False, ((16, 64), 64)),
-        ((64, 8), False, ((16, 8), 128)),
-        ((65536, 64), True, ((16, 64), 256)),
-    ],
-)
-def test_adapt_tile_linear(shape, backward, expected):
-    assert _adapt_tile((16, 64), 256, shape, NUM_SMS, policy=AdaptationPolicy.LINEAR, backward=backward) == expected
+def test_adapt_tile_linear(shape, expected):
+    assert _adapt_tile((16, 64), 256, shape, NUM_SMS, policy=AdaptationPolicy.LINEAR) == expected
 
 
 @pytest.mark.parametrize(
@@ -151,24 +135,14 @@ def test_adapt_tile_power_of_two_unchanged_by_ladder(capsys, num_sms):
                 assert (rows * columns) % block_dim == 0
 
 
-def test_adapt_tile_elementwise_backward(capsys):
-    # the element-wise tiles are grown whether or not their backward kernels run
-    for backward in (False, True):
-        adapted = _adapt_tile(
-            (16, 64), 256, (65536, 8), NUM_SMS, policy=AdaptationPolicy.ELEMENTWISE, backward=backward
-        )
-        assert adapted == ((128, 8), 256)
-
-
-@pytest.mark.parametrize("backward", [False, True])
 @pytest.mark.parametrize("num_sms", [1, 16, 76, 142])
-def test_adapt_tile_matmul_bounds(capsys, num_sms, backward):
+def test_adapt_tile_matmul_bounds(capsys, num_sms):
     # the adapted tile never needs more shared memory than the configured tile: no more elements (output tile), no
     # larger sum of dimensions (operand tiles), and the block dimension is at most the configured one
     for batch_size in (0, 1, 7, 64, 1000, 4096, 65536):
         for features in (1, 3, 8, 12, 64, 100, 256):
             (rows, columns), block_dim = _adapt_tile(
-                (16, 64), 256, (batch_size, features), num_sms, policy=AdaptationPolicy.MATMUL, backward=backward
+                (16, 64), 256, (batch_size, features), num_sms, policy=AdaptationPolicy.MATMUL
             )
             assert rows * columns <= 16 * 64 and rows + columns <= 16 + 64
             assert rows >= 16 and columns >= 8 and 32 <= block_dim <= 256
@@ -241,23 +215,15 @@ def test_adapt_cuda(capsys):
 
 
 @pytest.mark.skipif(not wp.is_cuda_available(), reason="requires a CUDA device")
-def test_adapt_backward(capsys):
+def test_adapt_tape(capsys):
+    # the adapted configuration does not depend on whether a tape records the launch
     device = wp.get_device("cuda:0")
     with kernel_config(tile_2d=(16, 64), block_dim=256, adaptive=True):
         config = get_kernel_config()
-    forward = config.adapt((65536, 8), device, policy=AdaptationPolicy.MATMUL)
-    # the backward kernels are only considered if gradients are required and a tape records the launch
-    assert config.adapt((65536, 8), device, policy=AdaptationPolicy.MATMUL, requires_grad=True) is forward
-    with wp.Tape():
-        assert config.adapt((65536, 8), device, policy=AdaptationPolicy.MATMUL) is forward
-        backward = config.adapt((65536, 8), device, policy=AdaptationPolicy.MATMUL, requires_grad=True)
-    tile, block_dim = _adapt_tile(
-        config.tile_2d, config.block_dim, (65536, 8), device.sm_count, policy=AdaptationPolicy.MATMUL, backward=True
-    )
-    assert (backward.tile_2d, backward.block_dim) == (tile, block_dim)
-    # policies that grow their tiles for the backward kernels too ignore it
-    with wp.Tape():
-        assert config.adapt((65536, 8), device, requires_grad=True) is config.adapt((65536, 8), device)
+    for policy in (AdaptationPolicy.ELEMENTWISE, AdaptationPolicy.MATMUL, AdaptationPolicy.LINEAR):
+        adapted = config.adapt((65536, 8), device, policy=policy)
+        with wp.Tape():
+            assert config.adapt((65536, 8), device, policy=policy) is adapted
 
 
 @pytest.mark.skipif(not wp.is_cuda_available(), reason="requires a CUDA device")
@@ -269,6 +235,44 @@ def test_adapt_equal_policies(capsys):
     adapted = [config.adapt((65536, 8), device, policy=policy) for policy in policies]
     assert all(other is adapted[0] for other in adapted) and len(config._adapted) == 1
     assert dataclasses.replace(AdaptationPolicy.LINEAR) == AdaptationPolicy.LINEAR != AdaptationPolicy.MATMUL
+
+
+def test_adaptation_policy_deprecated(capsys):
+    # 'grow_for_backward' is ignored
+    with pytest.warns(DeprecationWarning, match="'grow_for_backward' field is deprecated"):
+        policy = AdaptationPolicy(grow_for_backward=False)
+    assert policy == AdaptationPolicy() and policy.grow_for_backward is None
+    # 'limit_inference_threads_by_columns' sets 'limit_threads_by_columns'
+    with pytest.warns(DeprecationWarning, match="'limit_inference_threads_by_columns' field is deprecated"):
+        policy = dataclasses.replace(AdaptationPolicy.MATMUL, limit_inference_threads_by_columns=True)
+    assert policy == AdaptationPolicy.LINEAR and hash(policy) == hash(AdaptationPolicy.LINEAR)
+    assert policy.limit_inference_threads_by_columns is None
+    with pytest.warns(DeprecationWarning, match="'limit_inference_threads_by_columns' field is deprecated"):
+        assert dataclasses.replace(AdaptationPolicy.LINEAR, limit_inference_threads_by_columns=False) == (
+            AdaptationPolicy.MATMUL
+        )
+    # positional arguments in the v0.5.0 order (..., min_elements, grow_for_backward, limit_inference_...)
+    with pytest.warns(DeprecationWarning) as record:
+        policy = AdaptationPolicy((16, 8), True, 4, 2, False, 128, False, True)
+    assert policy == AdaptationPolicy.LINEAR and len(record) == 2
+    # no warning without the deprecated fields (they are reset, so dataclasses.replace does not pass them again)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert dataclasses.replace(policy, blocks_per_sm=4) == AdaptationPolicy.LINEAR
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda:0"])
+def test_adapt_requires_grad_deprecated(capsys, device):
+    if device.startswith("cuda") and not wp.is_cuda_available():
+        pytest.skip("requires a CUDA device")
+    device = wp.get_device(device)
+    config = get_kernel_config()
+    adapted = config.adapt((65536, 8), device, policy=AdaptationPolicy.MATMUL)
+    for requires_grad in (True, False):
+        with pytest.warns(DeprecationWarning, match="'requires_grad' argument is deprecated"):
+            assert config.adapt((65536, 8), device, policy=AdaptationPolicy.MATMUL, requires_grad=requires_grad) is (
+                adapted
+            )
 
 
 @pytest.mark.skipif(not wp.is_cuda_available(), reason="requires a CUDA device")
@@ -398,8 +402,8 @@ def _layer(name: str, requires_grad: bool, rng: np.random.Generator, device: wp.
 
 @pytest.mark.skipif(not wp.is_cuda_available(), reason="requires a CUDA device")
 @pytest.mark.parametrize("layer", ["Linear", "RNN", "GRU", "LSTM", "RNNCell", "GRUCell", "LSTMCell"])
-def test_layer_tile_backward(capsys, layer):
-    # the layers adapt their tiles for the backward kernels too only if they require gradients and a tape records them
+def test_layer_tile(capsys, layer):
+    # the layers adapt the same tile whether or not they require gradients and a tape records their launches
     device = wp.get_device("cuda:0")
     with kernel_config(tile_2d=(16, 64), block_dim=256, adaptive=True):
         config = get_kernel_config()
@@ -408,44 +412,43 @@ def test_layer_tile_backward(capsys, layer):
             modules[requires_grad] = _layer(layer, requires_grad, np.random.default_rng(0), device)
     modules[True][0].load_state_dict(modules[False][0].state_dict())
     policy = AdaptationPolicy.LINEAR if layer == "Linear" else AdaptationPolicy.MATMUL
-    expected = {
-        backward: _adapt_tile(
-            config.tile_2d,
-            config.block_dim,
-            (65536, 8),
-            device.sm_count,
-            policy=policy,
-            backward=backward,
-        )
-        for backward in (False, True)
-    }
-
-    def adapted_tile(module):
-        adapted = module.config.adapt((65536, 8), device, policy=policy, requires_grad=module.requires_grad)
-        return adapted.tile_2d, adapted.block_dim
 
     def flat(outputs):
         if isinstance(outputs, (tuple, list)):
             return np.concatenate([flat(output) for output in outputs])
         return outputs.numpy().ravel()
 
-    outputs = {}
-    for requires_grad, (module, inputs) in modules.items():
-        outputs[requires_grad] = flat(module(*inputs))  # not recorded: the same tile
+    outputs = {requires_grad: flat(module(*inputs)) for requires_grad, (module, inputs) in modules.items()}
     with wp.Tape():
         recorded = {requires_grad: flat(module(*inputs)) for requires_grad, (module, inputs) in modules.items()}
-    # the launches adapted their tiles to the (65536, 8) output (and only the module that requires gradients for the
-    # backward pass)
-    assert set(modules[False][0].config._adapted) == {((65536, 8), device.alias, policy, False)}
-    assert set(modules[True][0].config._adapted) == {
-        ((65536, 8), device.alias, policy, backward) for backward in (False, True)
-    }
-    assert adapted_tile(modules[False][0]) == expected[False]
-    with wp.Tape():
-        assert adapted_tile(modules[True][0]) == expected[True]
-    # the same outputs with every tile
+    # the launches adapted their tiles to the (65536, 8) output only
+    for module, _ in modules.values():
+        assert set(module.config._adapted) == {((65536, 8), device.alias, policy)}
+        adapted = module.config.adapt((65536, 8), device, policy=policy)
+        assert (adapted.tile_2d, adapted.block_dim) == _adapt_tile(
+            config.tile_2d, config.block_dim, (65536, 8), device.sm_count, policy=policy
+        )
+    # the same outputs, with or without gradients and tape
     for result in (outputs[True], recorded[False], recorded[True]):
         np.testing.assert_allclose(result, outputs[False], rtol=1e-5, atol=1e-6)
+    # the same gradients as with the configured (not adapted) tile, for the backward kernels run on the adapted tile
+    with kernel_config(tile_2d=(16, 64), block_dim=256, adaptive=False):
+        reference = _layer(layer, True, np.random.default_rng(0), device)
+    reference[0].load_state_dict(modules[True][0].state_dict())
+    gradients = []
+    for module, inputs in (modules[True], reference):
+        tape = wp.Tape()
+        with tape:
+            output = module(*inputs)
+        while isinstance(output, (tuple, list)):
+            output = output[0]
+        tape.backward(grads={output: wp.ones_like(output)})
+        arrays = [*module.parameters(), *(i for x in inputs for i in (x if isinstance(x, tuple) else (x,)))]
+        gradients.append([array.grad.numpy() for array in arrays])
+        tape.zero()
+    # (up to the float32 rounding of the gradients accumulated over the 65536 rows in a non-deterministic order)
+    for gradient, expected in zip(*gradients):
+        np.testing.assert_allclose(gradient, expected, rtol=1e-3, atol=1e-4 * np.abs(expected).max())
 
 
 @pytest.mark.parametrize(

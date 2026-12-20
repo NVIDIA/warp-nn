@@ -229,7 +229,7 @@ class GRUCell(Module):
             key, lambda: wp.empty(shape, dtype=dtype, device=self.device, requires_grad=self.requires_grad)
         )
         # launch kernel
-        config = self.config.adapt(shape, self.device, requires_grad=self.requires_grad, policy=AdaptationPolicy.MATMUL)
+        config = self.config.adapt(shape, self.device, policy=AdaptationPolicy.MATMUL)
         kernel = self.kernels.select(config=config)
         wp.launch_tiled(
             kernel,

@@ -148,7 +148,7 @@ class Linear(Module):
             key, lambda: wp.empty(shape, dtype=dtype, device=self.device, requires_grad=self.requires_grad)
         )
         # launch kernel
-        config = self.config.adapt(shape, self.device, requires_grad=self.requires_grad, policy=AdaptationPolicy.LINEAR)
+        config = self.config.adapt(shape, self.device, policy=AdaptationPolicy.LINEAR)
         kernel = self.kernels.select(config=config)
         wp.launch_tiled(
             kernel,

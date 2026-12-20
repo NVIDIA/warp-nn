@@ -242,9 +242,7 @@ class LSTM(Module):
         # - each time step writes its hidden and cell states to their own slices of the layer output and cell state
         #   arrays (rather than overwriting the same arrays), so that the tape can propagate the gradients through
         #   the sequence
-        config = self.config.adapt(
-            (batch_size, hidden_size), self.device, requires_grad=self.requires_grad, policy=AdaptationPolicy.MATMUL
-        )
+        config = self.config.adapt((batch_size, hidden_size), self.device, policy=AdaptationPolicy.MATMUL)
         kernel = self.kernels.select(config=config)
         dim = resolve_dim(config=config, shape=(batch_size, hidden_size), tiled=True)
         layer_input = input

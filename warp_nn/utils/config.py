@@ -17,6 +17,8 @@ from __future__ import annotations
 
 from typing import ClassVar, Generator
 
+import warnings
+
 import contextlib
 import dataclasses
 import functools
@@ -41,14 +43,6 @@ _ADAPTIVE = True  # adapt the tiles (and block dimension) to the launched arrays
 _WARP_SIZE = 32
 
 
-def _is_recording() -> bool:
-    # whether a wp.Tape is recording the launches (for differentiation). The recording tape is process-wide in Warp
-    # (not per thread): a tape recording on a thread affects the launches of the other threads too. Warp has no public
-    # API for it: it is set on the (private) runtime by wp.Tape.__enter__/__exit__, and the runtime is None before Warp
-    # is initialized
-    return getattr(wp._src.context.runtime, "tape", None) is not None
-
-
 def _adapt_tile(
     tile: tuple[int, ...],
     block_dim: int,
@@ -56,7 +50,6 @@ def _adapt_tile(
     num_sms: int,
     *,
     policy: AdaptationPolicy,
-    backward: bool = False,
 ) -> tuple[tuple[int, ...], int]:
     """Adapt a tile (and the block dimension) to the shape of the array it is launched on.
 
@@ -65,9 +58,7 @@ def _adapt_tile(
 
     1. **Narrow**: each dimension steps down (see below) while the smaller size still covers the array.
     2. **Grow**: the dimensions that do not cover the array are doubled (last first) while the tile has no more
-       elements than the configured tile (and, if limited by the policy, no larger sum of dimensions). Skipped for
-       launches whose backward kernels run too, if the policy does not grow them (see
-       :attr:`AdaptationPolicy.grow_for_backward`).
+       elements than the configured tile (and, if limited by the policy, no larger sum of dimensions).
     3. **Shrink**: while the grid has fewer blocks than ``policy.blocks_per_sm * num_sms`` (but some, i.e. the array
        is not empty), the dimensions step down (leading ones first), down to ``policy.min_elements``.
     4. **Block dimension**: the configured number of elements per thread (rounded up to a warp), up to the configured
@@ -75,7 +66,7 @@ def _adapt_tile(
        ``policy.thread_per_element_blocks_per_sm * num_sms``. Policies with ``thread_per_element_after_shrink`` also
        give one thread per element after shrinking the tile. The block dimension is then raised (never lowered) to the
        next number of whole warps, up to the configured block dimension, that divides the tile elements, if any, so that
-       every thread gets the same number of elements. Policies that limit inference threads by columns use a lower block
+       every thread gets the same number of elements. Policies that limit the threads by columns use a lower block
        dimension cap once the grid meets the block target. Warp may compile a separate kernel for each block dimension
        of a tile.
 
@@ -92,8 +83,6 @@ def _adapt_tile(
         thread per tile element of small grids, which only serve to keep the SMs busy.
     :param policy: The adaptation policy of the operation (e.g. :attr:`AdaptationPolicy.ELEMENTWISE` or
         :attr:`AdaptationPolicy.MATMUL`).
-    :param backward: Whether the backward kernels run on the adapted tile too (the launch is recorded for
-        differentiation).
 
     :return: The adapted tile and block dimension.
 
@@ -116,16 +105,15 @@ def _adapt_tile(
     ]
     elements = math.prod(adapted)
 
-    # 2. grow (unless the backward kernels run on the tile too, and the policy does not grow them).
-    if not (backward and not policy.grow_for_backward):
-        dims_sum = sum(adapted)
-        for dim in reversed(range(ndim)):
-            while adapted[dim] < shape[dim] and 2 * elements <= max_elements:
-                if policy.limit_dims_sum and dims_sum + adapted[dim] > max_dims_sum:
-                    break
-                dims_sum += adapted[dim]
-                adapted[dim] *= 2
-                elements *= 2
+    # 2. grow.
+    dims_sum = sum(adapted)
+    for dim in reversed(range(ndim)):
+        while adapted[dim] < shape[dim] and 2 * elements <= max_elements:
+            if policy.limit_dims_sum and dims_sum + adapted[dim] > max_dims_sum:
+                break
+            dims_sum += adapted[dim]
+            adapted[dim] *= 2
+            elements *= 2
 
     # 3. shrink (an empty array has no blocks to provide).
     elements_before_shrink = elements
@@ -150,7 +138,7 @@ def _adapt_tile(
             adapted[dim] = smaller
             elements = reduced_elements
     # 4. block dimension
-    if policy.limit_inference_threads_by_columns and not backward and blocks >= target_blocks > 0:
+    if policy.limit_threads_by_columns and blocks >= target_blocks > 0:
         # Across a full grid, use fewer warps per block and let each warp process more tile rows.
         column_warps = -(-adapted[-1] // _WARP_SIZE)
         block_dim = min(block_dim, column_warps * _WARP_SIZE)
@@ -191,15 +179,14 @@ class AdaptationPolicy:
     8 columns (the tensor-core MMA shape), and the rows plus columns (which set the shared memory of the operand
     tiles) are limited to the configured tile's. Small batches shrink the columns too once the rows are at their
     minimum: reloading the few input rows for each narrower column tile costs less than leaving SMs idle. The grid
-    targets 4 blocks per SM, while one thread per tile element is kept for grids below 2 blocks per SM. The tile is
-    not grown (its rows are kept at the configured 16 by default) for launches recorded for differentiation: their
-    backward kernels were fastest with 16 rows (Linear, RNN, GRU and LSTM layers of up to 64 output features,
-    batches of 64 to 32768, on an sm_89 GPU)."""
+    targets 4 blocks per SM, while one thread per tile element is kept for grids below 2 blocks per SM. The backward
+    kernels (recorded on a :class:`warp.Tape`) run on the same tile, adapted to the forward pass: they were fastest
+    with 16 rows for narrow outputs (Linear, RNN, GRU and LSTM layers of up to 64 output features), so training with
+    narrow outputs and large batches may be slower than with a tile adapted to them."""
 
     LINEAR: ClassVar[AdaptationPolicy]
     """Linear layers use the matrix multiplication tile (see :py:attr:`MATMUL`), with one warp per warp-sized span of
-    output columns when the inference grid meets the block target. This gives each warp more rows to process per
-    block."""
+    output columns when the grid meets the block target. This gives each warp more rows to process per block."""
 
     min_sizes: tuple[int, ...] = ()
     """Minimum sizes of the last tile dimensions. The other dimensions have a minimum size of 1."""
@@ -225,15 +212,43 @@ class AdaptationPolicy:
     min_elements: int = 128
     """Minimum number of elements of a tile shrunk to provide more blocks."""
 
-    grow_for_backward: bool = True
-    """Whether to grow the tile (see :py:meth:`KernelConfig.adapt`) for launches whose backward kernels run too.
+    grow_for_backward: bool | None = None
+    """Ignored: the tiles no longer depend on whether the backward kernels run on them.
 
-    The backward kernels (the adjoints of the forward kernels) run on the tile of the forward kernels, and may favor a
-    different tile than the forward pass alone.
+    .. deprecated:: 0.6.0
     """
 
-    limit_inference_threads_by_columns: bool = False
-    """Whether to cap the block at one warp per warp-sized span of tile columns for a well-filled inference grid."""
+    limit_inference_threads_by_columns: bool | None = None
+    """Alias of :py:attr:`limit_threads_by_columns`, set to it on creation (and then reset to ``None``).
+
+    .. deprecated:: 0.6.0
+
+        Use :py:attr:`limit_threads_by_columns` instead.
+    """
+
+    limit_threads_by_columns: bool = False
+    """Whether to cap the block at one warp per warp-sized span of tile columns for a well-filled grid."""
+
+    def __post_init__(self) -> None:
+        # deprecated fields (kept at their v0.5.0 positions), reset to None so that dataclasses.replace does not
+        # pass them again. object.__setattr__ bypasses the frozen __setattr__
+        if self.grow_for_backward is not None:
+            warnings.warn(
+                "The AdaptationPolicy's 'grow_for_backward' field is deprecated, ignored, and will be removed in a "
+                "future release.",
+                DeprecationWarning,
+                stacklevel=3,
+            )
+            object.__setattr__(self, "grow_for_backward", None)
+        if self.limit_inference_threads_by_columns is not None:
+            warnings.warn(
+                "The AdaptationPolicy's 'limit_inference_threads_by_columns' field is deprecated and will be removed "
+                "in a future release. Use 'limit_threads_by_columns' instead.",
+                DeprecationWarning,
+                stacklevel=3,
+            )
+            object.__setattr__(self, "limit_threads_by_columns", self.limit_inference_threads_by_columns)
+            object.__setattr__(self, "limit_inference_threads_by_columns", None)
 
     def __hash__(self) -> int:
         return self._hash
@@ -258,10 +273,8 @@ class AdaptationPolicy:
 
 
 AdaptationPolicy.ELEMENTWISE = AdaptationPolicy(thread_per_element_after_shrink=True)
-AdaptationPolicy.MATMUL = AdaptationPolicy(
-    min_sizes=(16, 8), limit_dims_sum=True, blocks_per_sm=4, grow_for_backward=False
-)
-AdaptationPolicy.LINEAR = dataclasses.replace(AdaptationPolicy.MATMUL, limit_inference_threads_by_columns=True)
+AdaptationPolicy.MATMUL = AdaptationPolicy(min_sizes=(16, 8), limit_dims_sum=True, blocks_per_sm=4)
+AdaptationPolicy.LINEAR = dataclasses.replace(AdaptationPolicy.MATMUL, limit_threads_by_columns=True)
 
 
 @dataclasses.dataclass(kw_only=True, frozen=True)
@@ -316,7 +329,7 @@ class KernelConfig:
 
     @functools.cached_property
     def _adapted(self) -> dict[tuple, KernelConfig]:
-        # (launch shape, device alias, policy, backward) -> adapted configuration
+        # (launch shape, device alias, policy) -> adapted configuration
         return {}
 
     def adapt(
@@ -325,7 +338,7 @@ class KernelConfig:
         device: wp.Device,
         *,
         policy: AdaptationPolicy = AdaptationPolicy.ELEMENTWISE,
-        requires_grad: bool = False,
+        requires_grad: bool | None = None,
     ) -> KernelConfig:
         """Get the configuration adapted to a launch shape on a device.
 
@@ -342,24 +355,27 @@ class KernelConfig:
         read it once, as the modules do when they are created) rather than getting a new one for each launch (e.g.
         with :py:func:`get_kernel_config`).
 
-        The backward kernels run on the resulting tile too if ``requires_grad`` is true and a :class:`warp.Tape` is
-        recording the launch, so that the forward-only launches of a module that requires gradients (e.g. inference)
-        get the same tile as a module that does not. Policies that grow their tiles for the backward kernels too
-        (see :py:attr:`AdaptationPolicy.grow_for_backward`) ignore it.
-
         :param shape: The launch shape (the array covered by the tiles), as a tuple.
         :param device: The device on which the kernels are launched.
         :param policy: The adaptation policy of the operation (e.g. :py:attr:`AdaptationPolicy.ELEMENTWISE` or
             :py:attr:`AdaptationPolicy.MATMUL`).
-        :param requires_grad: Whether the launched kernels require gradients (e.g. the module requires gradients).
+        :param requires_grad: Ignored: the configuration is adapted to the launch shape only.
+
+            .. deprecated:: 0.6.0
 
         :return: The adapted configuration.
 
         :raises ValueError: If the configured tile with the launch shape's number of dimensions has non-positive
             dimensions.
         """
-        backward = requires_grad and not policy.grow_for_backward and _is_recording()
-        key = (shape, device.alias, policy, backward)
+        if requires_grad is not None:
+            warnings.warn(
+                "The KernelConfig.adapt's 'requires_grad' argument is deprecated, ignored, and will be removed in a "
+                "future release. The configuration is adapted to the launch shape only.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+        key = (shape, device.alias, policy)
         try:
             return self._adapted[key]
         except KeyError:
@@ -370,9 +386,7 @@ class KernelConfig:
         if self.adaptive and hasattr(self, field):
             configured_tile = getattr(self, field)
             num_sms = device.sm_count if device.is_cuda else 0  # no SMs to keep busy: never shrink the tile
-            tile, block_dim = _adapt_tile(
-                configured_tile, self.block_dim, shape, num_sms, policy=policy, backward=backward
-            )
+            tile, block_dim = _adapt_tile(configured_tile, self.block_dim, shape, num_sms, policy=policy)
             if tile != configured_tile or block_dim != self.block_dim:
                 adapted = dataclasses.replace(self, **{field: tile}, block_dim=block_dim)
         self._adapted[key] = adapted

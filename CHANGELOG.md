@@ -19,6 +19,12 @@
 
 ### Changed
 - Update the minimum required Warp version to 1.19.0
+- Adapt the kernel tiles to the launch shape only, also when recording gradients
+
+### Deprecated
+- `KernelConfig.adapt`'s `requires_grad` and `AdaptationPolicy.grow_for_backward`: ignored,
+  as tiles no longer depend on gradient recording
+- `AdaptationPolicy.limit_inference_threads_by_columns`: use `limit_threads_by_columns` instead
 
 ### Fixed
 - Fix the precision of the `Adam` optimizer's bias corrections for `betas` close to 1

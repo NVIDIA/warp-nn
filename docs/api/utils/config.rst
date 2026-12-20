@@ -154,11 +154,8 @@ Matrix multiplications (the ``Linear``, ``RNN``, ``GRU`` and ``LSTM`` layers and
 constraints, given by their tile of ``(batch rows, output features)``:
 
 * The tile keeps at least 16 rows and 8 columns (the shape of the tensor-core instructions).
-* The rows plus columns, which set the shared memory used by the operand tiles, are limited to those of the
-  configured tile.
-* When a Linear inference grid reaches the block target, the block dimension is capped at one warp per 32 tile columns.
-* The tile does not grow (step 2) for launches recorded on a :class:`warp.Tape` by a module that requires
-  gradients, since the backward kernels run on the same tile and were measured to be fastest with 16 rows.
+* The rows plus columns, which set the shared memory used by the operand tiles, are limited to those of the configured tile.
+* When the grid of a Linear layer reaches the block target, the block dimension is capped at one warp per 32 tile columns.
 
 Examples
 --------
@@ -190,7 +187,7 @@ With the default configuration (``tile_1d=(1024,)``, ``tile_2d=(16, 64)`` and ``
       - ``(4096, 8)``
       - ``(16, 8)``
       - 128
-    * - Linear inference
+    * - Linear
       - ``(65536, 512)``
       - ``(16, 64)``
       - 64
@@ -198,13 +195,9 @@ With the default configuration (``tile_1d=(1024,)``, ``tile_2d=(16, 64)`` and ``
       - ``(65536, 8)``
       - ``(64, 8)``
       - 128
-    * - Linear inference
+    * - Linear
       - ``(65536, 8)``
       - ``(64, 8)``
-      - 32
-    * - Matrix multiplication (recorded for differentiation)
-      - ``(65536, 8)``
-      - ``(16, 8)``
       - 32
 
 For example, the ``(50_000,)`` array would only get 49 blocks of the configured ``(1024,)`` tile, fewer than the
