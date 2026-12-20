@@ -18,11 +18,10 @@ import functools
 import warp as wp
 
 from warp_nn.initializers import kaiming_uniform
+from warp_nn.modules._impl.gemm import reduction_chunk, tile_transposed_gemm_2d
 from warp_nn.modules.module import Module
 from warp_nn.modules.parameter import Parameter
 from warp_nn.utils import AdaptationPolicy, KernelConfig, resolve_dim
-
-from ._common import reduction_chunk, tile_transposed_gemm_2d
 
 
 def _create_kernels(config: KernelConfig, *, include_bias: bool, residual_dim: int):

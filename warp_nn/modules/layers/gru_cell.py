@@ -13,16 +13,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import functools
-
 import warp as wp
 
-from warp_nn.initializers import kaiming_uniform
-from warp_nn.modules.module import Module
-from warp_nn.modules.parameter import Parameter
-from warp_nn.utils import AdaptationPolicy, KernelConfig, resolve_dim
-
-from ._common import reduction_chunk, tile_transposed_dual_gemm_2d, tile_transposed_gemm_2d
+from warp_nn.modules._impl.gemm import tile_transposed_dual_gemm_2d, tile_transposed_gemm_2d
+from warp_nn.modules._impl.recurrent_module import RecurrentCell
+from warp_nn.utils import KernelConfig
 
 
 def _create_kernels(config: KernelConfig, *, include_bias: bool, residual_dim: int):
@@ -95,7 +90,10 @@ def _create_kernels(config: KernelConfig, *, include_bias: bool, residual_dim: i
     return kernel
 
 
-class GRUCell(Module):
+class GRUCell(RecurrentCell):
+    _num_gates = 3
+    _num_states = 1
+
     def __init__(
         self,
         input_size: int,
@@ -165,53 +163,14 @@ class GRUCell(Module):
             before loading their values (e.g. from a state dictionary) is undefined behavior.
         :param requires_grad: Whether the parameters and the cached output arrays of the module require gradients.
         """
-        super().__init__(requires_grad=requires_grad)
-        self.input_size = input_size
-        self.hidden_size = hidden_size
-        # create/register parameters
-        # - weights
-        self.weight_ih = Parameter(
-            wp.empty(shape=(3 * self.hidden_size, self.input_size), dtype=wp.float32, device=self.device),
-            requires_grad=self.requires_grad,
+        super().__init__(
+            input_size,
+            hidden_size,
+            create_kernels=_create_kernels,
+            bias=bias,
+            initialize_parameters=initialize_parameters,
+            requires_grad=requires_grad,
         )
-        self.weight_hh = Parameter(
-            wp.empty(shape=(3 * self.hidden_size, self.hidden_size), dtype=wp.float32, device=self.device),
-            requires_grad=self.requires_grad,
-        )
-        self.register_parameter(name="weight_ih", parameter=self.weight_ih)
-        self.register_parameter(name="weight_hh", parameter=self.weight_hh)
-        # - biases
-        if bias:
-            self.bias_ih = Parameter(
-                wp.empty(shape=(3 * self.hidden_size, 1), dtype=wp.float32, device=self.device),
-                requires_grad=self.requires_grad,
-            )
-            self.bias_hh = Parameter(
-                wp.empty(shape=(3 * self.hidden_size, 1), dtype=wp.float32, device=self.device),
-                requires_grad=self.requires_grad,
-            )
-            self.register_parameter(name="bias_ih", parameter=self.bias_ih)
-            self.register_parameter(name="bias_hh", parameter=self.bias_hh)
-        else:
-            self.bias_ih = None
-            self.bias_hh = None
-        # set default/initial values
-        if initialize_parameters:
-            self._initialize_parameters()
-        # runtime variables
-        self._output_cache = self.cache.group("output")
-        self.kernels.factory = functools.partial(
-            _create_kernels,
-            include_bias=self.bias_ih is not None,
-            residual_dim=reduction_chunk(self.config, max(self.input_size, self.hidden_size)),
-        )
-
-    def _initialize_parameters(self):
-        kaiming_uniform(self.weight_ih.data, mode="scale", scale=1.0 / self.hidden_size)
-        kaiming_uniform(self.weight_hh.data, mode="scale", scale=1.0 / self.hidden_size)
-        if self.bias_ih:
-            kaiming_uniform(self.bias_ih.data, mode="scale", scale=1.0 / self.hidden_size)
-            kaiming_uniform(self.bias_hh.data, mode="scale", scale=1.0 / self.hidden_size)
 
     def __call__(self, input: wp.array, hidden: wp.array) -> wp.array:
         """Forward pass of the module.
@@ -221,29 +180,4 @@ class GRUCell(Module):
 
         :return: The next hidden state array, with shape ``(batch_size, hidden_size)``.
         """
-        dtype = input.dtype
-        shape = (input.shape[0], self.hidden_size)
-        key = (shape, dtype)
-        # cache output
-        output = self._output_cache.get(
-            key, lambda: wp.empty(shape, dtype=dtype, device=self.device, requires_grad=self.requires_grad)
-        )
-        # launch kernel
-        config = self.config.adapt(shape, self.device, policy=AdaptationPolicy.MATMUL)
-        kernel = self.kernels.select(config=config)
-        wp.launch_tiled(
-            kernel,
-            dim=resolve_dim(config=config, shape=shape, tiled=True),
-            inputs=[
-                input,
-                hidden,
-                self.weight_ih.data,
-                self.weight_hh.data,
-                self.bias_ih.data if self.bias_ih else None,
-                self.bias_hh.data if self.bias_hh else None,
-            ],
-            outputs=[output, None],
-            device=self.device,
-            block_dim=config.block_dim,
-        )
-        return output
+        return self._forward(input, hidden)

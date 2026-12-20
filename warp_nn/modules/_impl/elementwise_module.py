@@ -36,8 +36,6 @@ from warp_nn.utils import KernelLauncher, resolve_dim
 
 
 class _ElementwiseModule(Module):
-    """Common implementation of :py:class:`UnaryModule`, :py:class:`BinaryModule` and :py:class:`TernaryModule`."""
-
     _num_inputs: int
 
     def __init__(
@@ -48,7 +46,9 @@ class _ElementwiseModule(Module):
         output_dtype: type | None = None,
         requires_grad: bool = True,
     ) -> None:
-        """:param function: The Warp function, taking one scalar per input and returning ``uint8`` (0 or 1) for Boolean
+        """Common implementation of :py:class:`UnaryModule`, :py:class:`BinaryModule` and :py:class:`TernaryModule`.
+
+        :param function: The Warp function, taking one scalar per input and returning ``uint8`` (0 or 1) for Boolean
             outputs, or a callable returning the function for a data type (e.g. for functions that need concrete
             argument types).
         :param dtypes: The supported data types.

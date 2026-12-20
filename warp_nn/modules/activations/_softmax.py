@@ -71,14 +71,17 @@ _SUM_EXP_KERNELS = overload_kernels(_sum_exp_kernel, num_accumulation_arrays=2, 
 
 
 class SoftmaxBase(Module):
-    """Shared implementation for Softmax-like activations that reduce along a single dimension.
-
-    Subclasses provide ``output_kernels``, keyed by the entries of ``ACCUMULATION_DTYPES`` and built with
-    ``overload_kernels(..., has_output=True)``, with each kernel taking ``(input, maximum, total)`` and writing
-    to an ``output`` array.
-    """
-
     def __init__(self, *, dim: int, output_kernels: dict[type, wp.Kernel], requires_grad: bool) -> None:
+        """Shared implementation for Softmax-like activations that reduce along a single dimension.
+
+        Subclasses provide ``output_kernels``, keyed by the entries of ``ACCUMULATION_DTYPES`` and built with
+        ``overload_kernels(..., has_output=True)``, with each kernel taking ``(input, maximum, total)`` and writing
+        to an ``output`` array.
+
+        :param dim: The dimension along which the function is computed.
+        :param output_kernels: The kernels computing the output, by data type.
+        :param requires_grad: Whether the cached output arrays of the module require gradients.
+        """
         super().__init__(requires_grad=requires_grad)
         self._dim = dim
         # runtime variables

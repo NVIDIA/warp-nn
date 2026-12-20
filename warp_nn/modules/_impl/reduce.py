@@ -294,8 +294,6 @@ class _Plan:
 
 
 class ReduceModule(Module):
-    """Base of the reductions over some dimensions of an array (not differentiable)."""
-
     def __init__(
         self,
         *,
@@ -305,6 +303,18 @@ class ReduceModule(Module):
         finish: wp.Function,
         dtypes: Sequence[type],
     ) -> None:
+        """Base of the reductions over some dimensions of an array (not differentiable).
+
+        :param axes: The reduced dimensions. Negative values count from the last dimension. If None, all the
+            dimensions are reduced.
+        :param keepdims: Whether the reduced dimensions are kept with size 1.
+        :param reduction: The reduction (``"sum"``, ``"max"`` or ``"min"``).
+        :param finish: The Warp function finishing the reduction from its value and the number of reduced elements,
+            ``(a, n) -> b``.
+        :param dtypes: The supported data types.
+
+        :raises ValueError: If ``axes`` contains duplicated values.
+        """
         super().__init__(requires_grad=False)
         self._axes = None if axes is None else tuple(int(axis) for axis in axes)
         if self._axes is not None and len(set(self._axes)) != len(self._axes):

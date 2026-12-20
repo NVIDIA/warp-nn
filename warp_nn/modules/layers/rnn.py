@@ -13,20 +13,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import functools
-
 import warp as wp
 
-from warp_nn.initializers import kaiming_uniform
-from warp_nn.modules.module import Module
-from warp_nn.modules.parameter import Parameter
-from warp_nn.utils import AdaptationPolicy, copy, resolve_dim
+from warp_nn.modules._impl.recurrent_module import RecurrentLayer
 
-from ._common import can_store_final_states, reduction_chunk, step_view
 from .rnn_cell import _create_kernels
 
 
-class RNN(Module):
+class RNN(RecurrentLayer):
+    _num_gates = 1
+    _num_states = 1
+
     def __init__(
         self,
         input_size: int,
@@ -108,65 +105,16 @@ class RNN(Module):
 
         :raises ValueError: If the number of layers is less than 1.
         """
-        super().__init__(requires_grad=requires_grad)
-        if num_layers < 1:
-            raise ValueError(f"The number of layers must be greater than or equal to 1, got {num_layers}")
-        self.input_size = input_size
-        self.hidden_size = hidden_size
-        self.num_layers = num_layers
-        self.bidirectional = bidirectional
-        self.batch_first = batch_first
-        self._num_directions = 2 if bidirectional else 1
-        # create/register parameters, per layer and direction
-        # - list of {"weight_ih": ..., "weight_hh": ..., "bias_ih": ..., "bias_hh": ...},
-        #   indexed by D * layer + direction
-        self._layer_parameters = []
-        for layer in range(self.num_layers):
-            layer_input_size = self.input_size if layer == 0 else self._num_directions * self.hidden_size
-            for direction in range(self._num_directions):
-                shapes = {
-                    "weight_ih": (self.hidden_size, layer_input_size),
-                    "weight_hh": (self.hidden_size, self.hidden_size),
-                }
-                if bias:
-                    shapes |= {"bias_ih": (self.hidden_size, 1), "bias_hh": (self.hidden_size, 1)}
-                parameters = {}
-                for name, shape in shapes.items():
-                    parameter = Parameter(
-                        wp.empty(shape=shape, dtype=wp.float32, device=self.device),
-                        requires_grad=self.requires_grad,
-                    )
-                    full_name = f"{name}_l{layer}{'_reverse' if direction else ''}"
-                    parameters[name] = self.register_parameter(name=full_name, parameter=parameter)
-                    setattr(self, full_name, parameter)
-                self._layer_parameters.append(parameters)
-        # set default/initial values
-        if initialize_parameters:
-            self._initialize_parameters()
-        # runtime variables
-        self._output_cache = self.cache.group("output")
-        self.kernels.factory = functools.partial(
-            _create_kernels,
-            include_bias=bias,
-            residual_dim=reduction_chunk(self.config, max(self.input_size, self._num_directions * self.hidden_size)),
-        )
-
-    def _initialize_parameters(self):
-        for parameter in self.parameters():
-            kaiming_uniform(parameter, mode="scale", scale=1.0 / self.hidden_size)
-
-    def _allocate_output(
-        self, leading_dims: tuple[int, int], hidden_shape: tuple[int, int, int], dtype: type
-    ) -> tuple[list[wp.array], wp.array, wp.array]:
-        """Allocate the outputs (of each layer), final hidden state and (default) initial hidden state arrays."""
-        output_shape = (*leading_dims, self._num_directions * self.hidden_size)
-        return (
-            [
-                wp.empty(output_shape, dtype=dtype, device=self.device, requires_grad=self.requires_grad)
-                for _ in range(self.num_layers)
-            ],
-            wp.empty(hidden_shape, dtype=dtype, device=self.device, requires_grad=self.requires_grad),
-            wp.zeros(hidden_shape, dtype=dtype, device=self.device),
+        super().__init__(
+            input_size,
+            hidden_size,
+            create_kernels=_create_kernels,
+            num_layers=num_layers,
+            bidirectional=bidirectional,
+            batch_first=batch_first,
+            bias=bias,
+            initialize_parameters=initialize_parameters,
+            requires_grad=requires_grad,
         )
 
     def __call__(self, input: wp.array, hidden: wp.array | None = None) -> tuple[wp.array, wp.array]:
@@ -184,62 +132,4 @@ class RNN(Module):
 
         :raises ValueError: If the shape of the input or hidden state array is not valid.
         """
-        if input.ndim != 3 or input.shape[2] != self.input_size:
-            layout = "batch_size, sequence_length" if self.batch_first else "sequence_length, batch_size"
-            raise ValueError(
-                f"Expected an input array with shape ({layout}, {self.input_size}), got {tuple(input.shape)}"
-            )
-        batch_size, sequence_length = input.shape[:2] if self.batch_first else (input.shape[1], input.shape[0])
-        num_directions, hidden_size = self._num_directions, self.hidden_size
-        hidden_shape = (num_directions * self.num_layers, batch_size, hidden_size)
-        if hidden is not None and tuple(hidden.shape) != hidden_shape:
-            raise ValueError(f"Expected a hidden state array with shape {hidden_shape}, got {tuple(hidden.shape)}")
-        dtype = input.dtype
-        key = (tuple(input.shape), dtype)
-        # cache outputs (of each layer), final hidden state and (default) initial hidden state
-        outputs, output_hidden, initial_hidden = self._output_cache.get(
-            key, lambda: self._allocate_output(input.shape[:2], hidden_shape, dtype)
-        )
-        if hidden is None:
-            hidden = initial_hidden
-        # launch kernels, one per layer, direction and time step
-        # - each time step writes its hidden state to its own slice of the layer output array (rather than
-        #   overwriting the same array), so that the tape can propagate the gradients through the sequence
-        config = self.config.adapt((batch_size, hidden_size), self.device, policy=AdaptationPolicy.MATMUL)
-        kernel = self.kernels.select(config=config)
-        dim = resolve_dim(config=config, shape=(batch_size, hidden_size), tiled=True)
-        layer_input = input
-        for layer, layer_output in enumerate(outputs):
-            for direction in range(num_directions):
-                index = layer * num_directions + direction
-                parameters = self._layer_parameters[index]
-                features = slice(direction * hidden_size, (direction + 1) * hidden_size)
-                state, final_hidden = hidden[index], output_hidden[index]
-                steps = list(reversed(range(sequence_length)) if direction else range(sequence_length))
-                # the last time step writes the final hidden state directly, unless it is not safe (then it is copied)
-                store_final = can_store_final_states(
-                    layer_input, steps, self.batch_first, initial_states=(state,), final_states=(final_hidden,)
-                )
-                for step, t in enumerate(steps):
-                    last = store_final and step == sequence_length - 1
-                    output = step_view(layer_output, t, self.batch_first)[:, features]
-                    wp.launch_tiled(
-                        kernel,
-                        dim=dim,
-                        inputs=[
-                            step_view(layer_input, t, self.batch_first),
-                            state,
-                            parameters["weight_ih"].data,
-                            parameters["weight_hh"].data,
-                            parameters["bias_ih"].data if "bias_ih" in parameters else None,
-                            parameters["bias_hh"].data if "bias_hh" in parameters else None,
-                        ],
-                        outputs=[output, final_hidden if last else None],
-                        device=self.device,
-                        block_dim=config.block_dim,
-                    )
-                    state = output
-                if not store_final:
-                    copy(state, final_hidden)
-            layer_input = layer_output
-        return outputs[-1], output_hidden
+        return self._forward(input, hidden)
