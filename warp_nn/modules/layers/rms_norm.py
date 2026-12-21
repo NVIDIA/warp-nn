@@ -15,20 +15,13 @@
 
 from __future__ import annotations
 
-import math
-
 import numpy as np
 import warp as wp
 
-from warp_nn.initializers import ones
-from warp_nn.modules.module import Module
-from warp_nn.modules.parameter import Parameter
-from warp_nn.utils import contiguous
-
-from ._normalization import Moments, normalize
+from warp_nn.modules._impl.normalization_module import TrailingNormalization
 
 
-class RMSNorm(Module):
+class RMSNorm(TrailingNormalization):
     def __init__(
         self,
         normalized_shape: int | tuple[int, ...],
@@ -75,28 +68,15 @@ class RMSNorm(Module):
             before loading their values (e.g. from a state dictionary) is undefined behavior.
         :param requires_grad: Whether the parameters and the cached output arrays of the module require gradients.
         """
-        super().__init__(requires_grad=requires_grad)
-        self.normalized_shape = (normalized_shape,) if isinstance(normalized_shape, int) else tuple(normalized_shape)
-        self.eps = float(np.finfo(np.float32).eps) if eps is None else eps
-        # create/register parameters
-        self.weight = None
-        if elementwise_affine:
-            self.weight = self.register_parameter(
-                "weight",
-                Parameter(
-                    wp.empty(shape=self.normalized_shape, dtype=wp.float32, device=self.device),
-                    requires_grad=self.requires_grad,
-                ),
-            )
-        # set default/initial values
-        if initialize_parameters:
-            self._initialize_parameters()
-        # runtime variables
-        self._output_cache = self.cache.group("output")
-
-    def _initialize_parameters(self):
-        if self.weight:
-            ones(self.weight.data)
+        super().__init__(
+            normalized_shape,
+            eps=float(np.finfo(np.float32).eps) if eps is None else eps,
+            centered=False,
+            weight=elementwise_affine,
+            bias=False,
+            initialize_parameters=initialize_parameters,
+            requires_grad=requires_grad,
+        )
 
     def __call__(self, input: wp.array) -> wp.array:
         """Forward pass of the module.
@@ -107,35 +87,5 @@ class RMSNorm(Module):
 
         :raises ValueError: If the trailing dimensions of the input array do not match the normalized shape.
         """
-        shape = tuple(input.shape)
-        if shape[len(shape) - len(self.normalized_shape) :] != self.normalized_shape:
-            raise ValueError(
-                f"The trailing dimensions of the input array {shape} must match the normalized shape "
-                f"{self.normalized_shape}"
-            )
-        features = math.prod(self.normalized_shape)
-        rows = math.prod(shape) // features
-        # cache output and statistics
-        output, moments = self._output_cache.get(
-            shape,
-            lambda: (
-                wp.empty(shape, dtype=wp.float32, device=self.device, requires_grad=self.requires_grad),
-                Moments(rows, features, centered=False, device=self.device, requires_grad=self.requires_grad),
-            ),
-        )
-        # launch kernels (the variance of the non-centered input is its mean square)
-        input = contiguous(input)
-        moments.compute(input.reshape((1, rows, features)), device=self.device)
-        normalize(
-            input.reshape((rows, features, 1)),
-            None,
-            moments.var,
-            weight=self.weight.data if self.weight else None,
-            bias=None,
-            eps=self.eps,
-            batch_stride=1,
-            group_size=features,
-            output=output.reshape((rows, features, 1)),
-            device=self.device,
-        )
-        return output
+        # the variance of the non-centered input is its mean square
+        return self._forward(input)

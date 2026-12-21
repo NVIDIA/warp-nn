@@ -13,19 +13,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import math
-
 import warp as wp
 
-from warp_nn.initializers import ones, zeros
-from warp_nn.modules.module import Module
-from warp_nn.modules.parameter import Parameter
-from warp_nn.utils import contiguous
-
-from ._normalization import Moments, normalize
+from warp_nn.modules._impl.normalization_module import ChannelNormalization
 
 
-class GroupNorm(Module):
+class GroupNorm(ChannelNormalization):
     def __init__(
         self,
         num_groups: int,
@@ -82,41 +75,16 @@ class GroupNorm(Module):
 
         :raises ValueError: If ``num_channels`` is not divisible by ``num_groups``.
         """
-        super().__init__(requires_grad=requires_grad)
-        if num_groups <= 0 or num_channels % num_groups:
-            raise ValueError(f"num_channels ({num_channels}) must be divisible by num_groups ({num_groups})")
+        super().__init__(
+            num_channels,
+            num_groups=num_groups,
+            eps=eps,
+            affine=affine,
+            initialize_parameters=initialize_parameters,
+            requires_grad=requires_grad,
+        )
         self.num_groups = num_groups
         self.num_channels = num_channels
-        self.eps = eps
-        # create/register parameters
-        self.weight = None
-        self.bias = None
-        if affine:
-            self.weight = self.register_parameter(
-                "weight",
-                Parameter(
-                    wp.empty(shape=(num_channels,), dtype=wp.float32, device=self.device),
-                    requires_grad=self.requires_grad,
-                ),
-            )
-            self.bias = self.register_parameter(
-                "bias",
-                Parameter(
-                    wp.empty(shape=(num_channels,), dtype=wp.float32, device=self.device),
-                    requires_grad=self.requires_grad,
-                ),
-            )
-        # set default/initial values
-        if initialize_parameters:
-            self._initialize_parameters()
-        # runtime variables
-        self._output_cache = self.cache.group("output")
-
-    def _initialize_parameters(self):
-        if self.weight:
-            ones(self.weight.data)
-        if self.bias:
-            zeros(self.bias.data)
 
     def __call__(self, input: wp.array) -> wp.array:
         """Forward pass of the module.
@@ -127,39 +95,4 @@ class GroupNorm(Module):
 
         :raises ValueError: If the input array's shape is not supported.
         """
-        shape = tuple(input.shape)
-        if len(shape) < 2 or shape[1] != self.num_channels:
-            raise ValueError(
-                f"Expected an input array with shape (batch_size, {self.num_channels}, *), got shape {shape}"
-            )
-        batch_size = shape[0]
-        features = math.prod(shape[2:])
-        rows = batch_size * self.num_groups
-        group_size = self.num_channels // self.num_groups
-        # cache output and statistics
-        output, moments = self._output_cache.get(
-            shape,
-            lambda: (
-                wp.empty(shape, dtype=wp.float32, device=self.device, requires_grad=self.requires_grad),
-                Moments(
-                    rows, group_size * features, centered=True, device=self.device, requires_grad=self.requires_grad
-                ),
-            ),
-        )
-        # launch kernels
-        input = contiguous(input)
-        moments.compute(input.reshape((1, rows, group_size * features)), device=self.device)
-        view_shape = (batch_size, self.num_channels, features)
-        normalize(
-            input.reshape(view_shape),
-            moments.mean,
-            moments.var,
-            weight=self.weight.data if self.weight else None,
-            bias=self.bias.data if self.bias else None,
-            eps=self.eps,
-            batch_stride=self.num_groups,
-            group_size=group_size,
-            output=output.reshape(view_shape),
-            device=self.device,
-        )
-        return output
+        return self._forward(input)

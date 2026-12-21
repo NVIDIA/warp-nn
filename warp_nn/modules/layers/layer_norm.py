@@ -15,19 +15,12 @@
 
 from __future__ import annotations
 
-import math
-
 import warp as wp
 
-from warp_nn.initializers import ones, zeros
-from warp_nn.modules.module import Module
-from warp_nn.modules.parameter import Parameter
-from warp_nn.utils import contiguous
-
-from ._normalization import Moments, normalize
+from warp_nn.modules._impl.normalization_module import TrailingNormalization
 
 
-class LayerNorm(Module):
+class LayerNorm(TrailingNormalization):
     def __init__(
         self,
         normalized_shape: int | tuple[int, ...],
@@ -79,39 +72,15 @@ class LayerNorm(Module):
             before loading their values (e.g. from a state dictionary) is undefined behavior.
         :param requires_grad: Whether the parameters and the cached output arrays of the module require gradients.
         """
-        super().__init__(requires_grad=requires_grad)
-        self.normalized_shape = (normalized_shape,) if isinstance(normalized_shape, int) else tuple(normalized_shape)
-        self.eps = eps
-        # create/register parameters
-        self.weight = None
-        self.bias = None
-        if elementwise_affine:
-            self.weight = self.register_parameter(
-                "weight",
-                Parameter(
-                    wp.empty(shape=self.normalized_shape, dtype=wp.float32, device=self.device),
-                    requires_grad=self.requires_grad,
-                ),
-            )
-            if bias:
-                self.bias = self.register_parameter(
-                    "bias",
-                    Parameter(
-                        wp.empty(shape=self.normalized_shape, dtype=wp.float32, device=self.device),
-                        requires_grad=self.requires_grad,
-                    ),
-                )
-        # set default/initial values
-        if initialize_parameters:
-            self._initialize_parameters()
-        # runtime variables
-        self._output_cache = self.cache.group("output")
-
-    def _initialize_parameters(self):
-        if self.weight:
-            ones(self.weight.data)
-        if self.bias:
-            zeros(self.bias.data)
+        super().__init__(
+            normalized_shape,
+            eps=eps,
+            centered=True,
+            weight=elementwise_affine,
+            bias=elementwise_affine and bias,
+            initialize_parameters=initialize_parameters,
+            requires_grad=requires_grad,
+        )
 
     def __call__(self, input: wp.array) -> wp.array:
         """Forward pass of the module.
@@ -122,35 +91,4 @@ class LayerNorm(Module):
 
         :raises ValueError: If the trailing dimensions of the input array do not match the normalized shape.
         """
-        shape = tuple(input.shape)
-        if shape[len(shape) - len(self.normalized_shape) :] != self.normalized_shape:
-            raise ValueError(
-                f"The trailing dimensions of the input array {shape} must match the normalized shape "
-                f"{self.normalized_shape}"
-            )
-        features = math.prod(self.normalized_shape)
-        rows = math.prod(shape) // features
-        # cache output and statistics
-        output, moments = self._output_cache.get(
-            shape,
-            lambda: (
-                wp.empty(shape, dtype=wp.float32, device=self.device, requires_grad=self.requires_grad),
-                Moments(rows, features, centered=True, device=self.device, requires_grad=self.requires_grad),
-            ),
-        )
-        # launch kernels
-        input = contiguous(input)
-        moments.compute(input.reshape((1, rows, features)), device=self.device)
-        normalize(
-            input.reshape((rows, features, 1)),
-            moments.mean,
-            moments.var,
-            weight=self.weight.data if self.weight else None,
-            bias=self.bias.data if self.bias else None,
-            eps=self.eps,
-            batch_stride=1,
-            group_size=features,
-            output=output.reshape((rows, features, 1)),
-            device=self.device,
-        )
-        return output
+        return self._forward(input)

@@ -275,7 +275,7 @@ def _rows_view(array: wp.array, rows: int, cols: int, lanes: bool) -> wp.array:
     return array.reshape((rows, cols))
 
 
-@dataclasses.dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
 class _Plan:
     """Launch of a reduction for an input layout (shape, strides, data type and alignment)."""
 
