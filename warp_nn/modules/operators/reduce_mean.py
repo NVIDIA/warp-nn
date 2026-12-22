@@ -13,18 +13,36 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from typing import Any, Sequence
+from typing import Sequence
+
+import functools
 
 import warp as wp
 
 from warp_nn.modules._impl.kernel_factory import FLOAT_DTYPES
-from warp_nn.modules._impl.reduce import ReduceModule
+from warp_nn.modules._impl.reduce_module import ReduceModule
 
 
-def _create_function():
+@functools.cache
+def _create_function(dtype: type) -> wp.Function:
+    # float16 sums are accumulated in float32: partial sums may exceed the float16 range (65504) even if the mean does
+    # not
+    accumulator = wp.float32 if dtype is wp.float16 else dtype
+
     @wp.func
-    def function(a: Any, n: int):
-        return a / a.dtype(n)
+    def function(a: accumulator, b: accumulator) -> accumulator:
+        return a + b
+
+    return function
+
+
+@functools.cache
+def _create_finish_function(dtype: type) -> wp.Function:
+    accumulator = wp.float32 if dtype is wp.float16 else dtype
+
+    @wp.func
+    def function(value: accumulator, size: int) -> accumulator:
+        return value / accumulator(size)
 
     return function
 
@@ -39,9 +57,9 @@ class ReduceMean(ReduceModule):
 
             \text{ReduceMean}(x) = \frac{1}{n} \sum_{i} x_i
 
-        where :math:`i` runs over the reduced dimensions. The input array is processed as rows of the reduced elements
-        (its reduced dimensions are moved last first, copying non-contiguous views), reduced by tiles of whole rows, or
-        with one thread block per row for rows too long for a tile. The operation is not differentiable, so the output
+        where :math:`i` runs over the reduced dimensions. Float16 sums are accumulated (and divided) in float32. The
+        reduced dimensions are read in place if they are adjacent (and the input array is contiguous), otherwise they
+        are moved last into a contiguous copy of the input array. The operation is not differentiable, so the output
         arrays never require gradients.
 
         :param axes: The reduced dimensions. Negative values count from the last dimension. If not given, all the
@@ -50,4 +68,20 @@ class ReduceMean(ReduceModule):
 
         :raises ValueError: If ``axes`` contains duplicated values.
         """
-        super().__init__(axes=axes, keepdims=keepdims, reduction="sum", finish=_create_function(), dtypes=FLOAT_DTYPES)
+        super().__init__(
+            axes=axes, keepdims=keepdims, combine=_create_function, finish=_create_finish_function, dtypes=FLOAT_DTYPES
+        )
+
+    def __call__(self, input: wp.array) -> wp.array:
+        """Forward pass of the reduction.
+
+        :param input: The input array, with up to 4 dimensions. It can be non-contiguous.
+
+        :return: The output array, with the reduced dimensions removed (or kept with size 1 if ``keepdims``).
+
+        :raises ValueError: If the input array is not on the module's device, if an axis is out of range, or if a
+            reduced dimension is empty.
+        :raises TypeError: If the input array's data type is not supported.
+        :raises NotImplementedError: If all the dimensions are reduced without ``keepdims`` (scalar outputs).
+        """
+        return self._forward(input)
