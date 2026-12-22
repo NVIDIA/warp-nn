@@ -20,7 +20,7 @@ from typing import Any
 import warp as wp
 
 from warp_nn.optimizers.optimizer import Optimizer, _clip_by_norm_factor
-from warp_nn.utils import KernelConfig, ScopedCapture, resolve_dim
+from warp_nn.utils import KernelConfig, KernelLauncher, ScopedCapture
 
 
 def _create_kernels(
@@ -132,6 +132,15 @@ class SGD(Optimizer):
             weight_decay=self._weight_decay,
             max_norm=self._max_norm,
         )
+        self._launcher_prepare = KernelLauncher(
+            self._kernel_prepare,
+            dim=1,
+            device=self._device,
+            # same block_dim as the tiled step kernel (same module): Warp compiles a module once per block_dim,
+            # and compiling the tiled kernel with a block_dim of 1 is extremely slow on CUDA
+            block_dim=self._config.block_dim,
+        )
+        self._launchers_step = self._tiled_launchers(self._kernel_step, self._parameters)
 
     def step(self, *, lr: float | None = None) -> None:
         """Perform an optimization step to update parameters.
@@ -151,23 +160,11 @@ class SGD(Optimizer):
             with ScopedCapture(device=self.device, enabled=self._device.is_cuda and not self._disable_graph) as capture:
                 if self._max_norm is not None:
                     self._launch_sum_squares()
-                wp.launch(
-                    self._kernel_prepare,
-                    dim=1,
-                    inputs=[self._timestep, self._lr, self._array_sum_squares, self._scalars],
-                    device=self._device,
-                    # same block_dim as the tiled step kernel (same module): Warp compiles a module once per block_dim,
-                    # and compiling the tiled kernel with a block_dim of 1 is extremely slow on CUDA
-                    block_dim=self._config.block_dim,
-                )
-                for parameters, gradients, velocity in zip(self._parameters, self._gradients, self._velocity):
-                    wp.launch_tiled(
-                        self._kernel_step,
-                        dim=resolve_dim(config=self._config, shape=parameters.shape, tiled=True),
-                        inputs=[parameters, gradients, velocity, self._scalars],
-                        device=self._device,
-                        block_dim=self._config.block_dim,
-                    )
+                self._launcher_prepare(inputs=(self._timestep, self._lr, self._array_sum_squares, self._scalars))
+                for launcher, parameters, gradients, velocity in zip(
+                    self._launchers_step, self._parameters, self._gradients, self._velocity
+                ):
+                    launcher(inputs=(parameters, gradients, velocity, self._scalars))
             self._graph_step = capture.graph
         if self._graph_step is not None:
             wp.capture_launch(self._graph_step)

@@ -179,3 +179,40 @@ def test_step_single_block_dim(capsys, optimizer_class, disable_graph, max_norm)
         except (TypeError, ValueError):
             pytest.skip("Unexpected layout of Warp's `Module.execs` keys")
         assert block_dims == {optimizer._config.block_dim}, f"module: {module.name}"
+
+
+@pytest.mark.parametrize("max_norm", [None, 1.0])
+@pytest.mark.parametrize("disable_graph", [True, False])
+@pytest.mark.parametrize("optimizer_class", [Adam, SGD])
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_launches_replayed(capsys, monkeypatch, device, optimizer_class, disable_graph, max_norm):
+    if not utilities.is_device_available(device):
+        pytest.skip(f"Device '{device}' is not available")
+    # whether each launch records the launch (instead of launching it as usual), and the arguments bound again
+    records, binds = [], []
+    for name in ("launch", "launch_tiled"):
+
+        def launch(*args, original=getattr(wp, name), **kwargs):
+            records.append(kwargs.get("record_cmd", False))
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(wp, name, launch)
+    set_param_at_index = wp.Launch.set_param_at_index
+
+    def bind(self, index, value, adjoint=False):
+        binds.append(index)
+        return set_param_at_index(self, index, value, adjoint)
+
+    monkeypatch.setattr(wp.Launch, "set_param_at_index", bind)
+
+    gradients = [utilities.sample_array(shape=shape) for shape in [(10, 20), (7,)]]
+    parameters = _create_parameters(gradients, device)
+    optimizer = optimizer_class(parameters, max_norm=max_norm, device=device, disable_graph=disable_graph)
+    for _ in range(3):
+        optimizer.clip_by_total_norm(max_norm, disable_graph=True)
+        optimizer.step()
+    # each launch is recorded once (the preparation and a step per parameter, and the sum of squares and clipping per
+    # gradient), then replayed (or replayed by the captured graph) without binding its arguments again
+    num_launches = 1 + len(parameters) + (2 * len(gradients) if max_norm is not None else 0)
+    assert records == [True] * num_launches
+    assert binds == []

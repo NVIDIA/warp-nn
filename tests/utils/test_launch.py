@@ -163,11 +163,18 @@ def test_same_parameter(capsys, set_params):
         (True, 1, False),
         (None, None, True),
         (None, 0, False),
-        (wp.vec2i(1, 2), wp.vec2i(1, 2), False),  # other values (mutable) are bound again
+        (wp.vec2i(1, 2), wp.vec2i(1, 2), False),  # another object (other values are bound by identity)
     ],
 )
 def test_is_bound(capsys, bound, value, expected):
     assert launch._is_bound(value, bound, None) is expected
+
+
+def test_is_bound_by_identity(capsys):
+    # values packed as they are (e.g. Warp vectors): the same object is still bound, whatever its contents
+    vector = wp.vec2i(1, 2)
+    assert launch._is_bound(vector, vector, vector)
+    assert not launch._is_bound(wp.vec2i(1, 2), vector, vector)
 
 
 def test_is_bound_arrays(capsys):
@@ -338,18 +345,72 @@ def test_number_of_arguments(capsys):
         launcher(inputs=[x], outputs=[x])
 
 
-def test_by_value_arguments(capsys, set_params):
-    # vectors (mutable) are bound again at every replay
-    @wp.kernel
-    def offset_kernel(offset: wp.vec2, y: wp.array(dtype=wp.vec2)):
-        y[wp.tid()] = offset
+@wp.kernel
+def _offset_kernel(offset: wp.vec2, y: wp.array(dtype=wp.vec2)):
+    y[wp.tid()] = offset
 
-    launcher = KernelLauncher(offset_kernel, dim=2, device="cpu")
-    output = wp.zeros(2, dtype=wp.vec2, device="cpu")
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_by_value_arguments(capsys, device, set_params):
+    # other vector objects are bound again at every replay (even with the same contents)
+    if not is_device_available(device):
+        pytest.skip(f"Device '{device}' is not available")
+    launcher = KernelLauncher(_offset_kernel, dim=2, device=device)
+    output = wp.zeros(2, dtype=wp.vec2, device=device)
     for value in (1.0, 1.0, 2.0, 3.0):  # recorded, then replayed
         launcher(inputs=[wp.vec2(value, -value)], outputs=[output])
         np.testing.assert_allclose(output.numpy(), [[value, -value]] * 2)
     assert set_params == [0, 0, 0]
+
+
+@wp.struct
+class _Offset:
+    value: wp.vec2
+
+
+@wp.kernel
+def _struct_offset_kernel(offset: _Offset, y: wp.array(dtype=wp.vec2)):
+    y[wp.tid()] = offset.value
+
+
+@pytest.mark.parametrize(
+    "kernel, make",
+    [
+        (_offset_kernel, lambda value: (value, -value)),  # a tuple for a vector: packed as a new vector
+        (_struct_offset_kernel, None),  # a struct: packed as its ctypes value
+    ],
+    ids=["tuple", "struct"],
+)
+def test_values_packed_as_new_objects(capsys, set_params, kernel, make):
+    # the same object is bound again at every replay, since it is not the packed parameter
+    if make is None:
+        offset = _Offset()
+
+        def make(value):
+            offset.value = wp.vec2(value, -value)
+            return offset
+
+    launcher = KernelLauncher(kernel, dim=2, device="cpu")
+    output = wp.zeros(2, dtype=wp.vec2, device="cpu")
+    for value in (1.0, 2.0, 3.0):  # recorded, then replayed
+        launcher(inputs=[make(value)], outputs=[output])
+        np.testing.assert_allclose(output.numpy(), [[value, -value]] * 2)
+    assert set_params == [0, 0]
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_same_vector_object(capsys, device, set_params):
+    # the same vector object is not bound again, and the launch reads its current contents (as warp.launch)
+    if not is_device_available(device):
+        pytest.skip(f"Device '{device}' is not available")
+    launcher = KernelLauncher(_offset_kernel, dim=2, device=device)
+    output = wp.zeros(2, dtype=wp.vec2, device=device)
+    offset = wp.vec2(1.0, -1.0)
+    for value in (1.0, 1.0, 2.0):  # recorded, then replayed
+        offset[0], offset[1] = value, -value
+        launcher(inputs=[offset], outputs=[output])
+        np.testing.assert_allclose(output.numpy(), [[value, -value]] * 2)
+    assert set_params == []
 
 
 def test_generic_kernel(capsys):

@@ -16,12 +16,13 @@
 from typing import Any
 
 import functools
+import math
 
 import warp as wp
 
 from warp_nn.modules._impl.kernel_factory import FLOAT_DTYPES, INT_DTYPES, OverloadedKernels, create_elementwise_kernels
 from warp_nn.modules.module import Module
-from warp_nn.utils import KernelConfig, resolve_dim
+from warp_nn.utils import KernelConfig, KernelLauncher, resolve_dim
 
 
 def _create_function():
@@ -62,6 +63,7 @@ class Concatenate(Module):
         self._dim = int(dim)
         # runtime variables
         self._output_cache = self.cache.group("output")
+        self._launch_cache = self.cache.group("launch")
         self.kernels.factory = functools.partial(_create_kernels, function=_create_function())
 
     @property
@@ -103,8 +105,8 @@ class Concatenate(Module):
                 )
         output_shape = shape[:dim] + (sum(other[dim] for other in shapes),) + shape[dim + 1 :]
         key = (output_shape, dtype)
-        # raise TypeError if the input arrays are not supported
-        self.kernels.select(config=self.config.adapt(shape, self.device), key=(ndim, dtype))
+        # cache launchers (raise TypeError if the input arrays are not supported)
+        launchers = self._launch_cache.get((shapes, dtype), lambda: self._launchers(shapes, dtype))
         # cache output
         output = self._output_cache.get(
             key,
@@ -117,21 +119,35 @@ class Concatenate(Module):
         )
         # launch kernels (one per input array, which is copied into its slice of the output array)
         offset = 0
-        for input, input_shape in zip(inputs, shapes):
+        for input, input_shape, launcher in zip(inputs, shapes, launchers):
             size = input_shape[dim]
             # an empty slice of the output array cannot be indexed
-            if input.size:
+            if launcher is not None:
                 index = [slice(None)] * ndim
                 index[dim] = slice(offset, offset + size)
-                config = self.config.adapt(input_shape, self.device)
-                kernel = self.kernels.select(config=config, key=(ndim, dtype))
-                wp.launch_tiled(
-                    kernel,
-                    dim=resolve_dim(config=config, shape=input_shape, tiled=True),
-                    inputs=[input],
-                    outputs=[output[tuple(index)]],
-                    device=self.device,
-                    block_dim=config.block_dim,
-                )
+                launcher(inputs=(input,), outputs=(output[tuple(index)],))
             offset += size
         return output
+
+    def _launchers(self, shapes: tuple[tuple[int, ...], ...], dtype: type) -> list[KernelLauncher | None]:
+        """Create the launchers copying each input array into its slice of the output array (None if it is empty).
+
+        :raises TypeError: If the data type or number of dimensions is not supported.
+        """
+        launchers = []
+        for shape in shapes:
+            # the module's configuration adapted to the input shape (on the module's device) selects the kernel
+            config = self.config.adapt(shape, self.device)
+            kernel = self.kernels.select(config=config, key=(len(shape), dtype))
+            launchers.append(
+                KernelLauncher(
+                    kernel,
+                    dim=resolve_dim(config=config, shape=shape, tiled=True),
+                    device=self.device,
+                    block_dim=config.block_dim,
+                    tiled=True,
+                )
+                if math.prod(shape)
+                else None
+            )
+        return launchers

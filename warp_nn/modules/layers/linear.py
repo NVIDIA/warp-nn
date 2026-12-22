@@ -21,7 +21,7 @@ from warp_nn.initializers import kaiming_uniform
 from warp_nn.modules._impl.gemm import reduction_chunk, tile_transposed_gemm_2d
 from warp_nn.modules.module import Module
 from warp_nn.modules.parameter import Parameter
-from warp_nn.utils import AdaptationPolicy, KernelConfig, resolve_dim
+from warp_nn.utils import AdaptationPolicy, KernelConfig, KernelLauncher, resolve_dim
 
 
 def _create_kernels(config: KernelConfig, *, include_bias: bool, residual_dim: int):
@@ -121,6 +121,7 @@ class Linear(Module):
             self._initialize_parameters()
         # runtime variables
         self._output_cache = self.cache.group("output")
+        self._launch_cache = self.cache.group("launch")
         self.kernels.factory = functools.partial(
             _create_kernels,
             include_bias=self.bias is not None,
@@ -131,6 +132,20 @@ class Linear(Module):
         kaiming_uniform(self.weight.data, mode="scale", scale=1.0 / self.in_features)
         if self.bias:
             kaiming_uniform(self.bias.data, mode="scale", scale=1.0 / self.in_features)
+
+    def _launcher(self, shape: tuple[int, int]) -> KernelLauncher:
+        """Create the launcher of the kernel for the given output shape.
+
+        The module's configuration, adapted to the output shape (on the module's device), selects the kernel.
+        """
+        config = self.config.adapt(shape, self.device, policy=AdaptationPolicy.LINEAR)
+        return KernelLauncher(
+            self.kernels.select(config=config),
+            dim=resolve_dim(config=config, shape=shape, tiled=True),
+            device=self.device,
+            block_dim=config.block_dim,
+            tiled=True,
+        )
 
     def __call__(self, input: wp.array) -> wp.array:
         """Forward pass of the module.
@@ -146,17 +161,10 @@ class Linear(Module):
         output = self._output_cache.get(
             key, lambda: wp.empty(shape, dtype=dtype, device=self.device, requires_grad=self.requires_grad)
         )
+        # cache launcher
+        launcher = self._launch_cache.get(key, lambda: self._launcher(shape))
         # launch kernel
-        config = self.config.adapt(shape, self.device, policy=AdaptationPolicy.LINEAR)
-        kernel = self.kernels.select(config=config)
-        wp.launch_tiled(
-            kernel,
-            dim=resolve_dim(config=config, shape=shape, tiled=True),
-            inputs=[input, self.weight.data, self.bias.data if self.bias else None],
-            outputs=[output],
-            device=self.device,
-            block_dim=config.block_dim,
-        )
+        launcher(inputs=(input, self.weight.data, self.bias.data if self.bias else None), outputs=(output,))
         return output
 
 

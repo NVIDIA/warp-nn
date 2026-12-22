@@ -18,7 +18,7 @@ from __future__ import annotations
 import warp as wp
 
 from warp_nn.modules.module import Module
-from warp_nn.utils import contiguous
+from warp_nn.utils import KernelLauncher, contiguous
 
 from ._common import expand_tuple
 from ._pooling import gather_kernel, max_pool_indices_kernel, output_size, to_vec2i, validate_arguments
@@ -47,6 +47,7 @@ class _MaxPool(Module):
         )
         # runtime variables
         self._output_cache = self.cache.group("output")
+        self._launch_cache = self.cache.group("launch")
 
     def _allocate_output(
         self, shape: tuple[int, ...], view_prefix: tuple[int, ...]
@@ -75,25 +76,24 @@ class _MaxPool(Module):
         view_prefix = (1,) * (2 - spatial_dims)
         # cache output and indices
         output, output_view, indices = self._output_cache.get(shape, lambda: self._allocate_output(shape, view_prefix))
+        # cache launchers (and the window arguments, passed as the same objects at every call: not bound again)
+        indices_launcher, gather_launcher, window = self._launch_cache.get(
+            shape,
+            lambda: (
+                KernelLauncher(max_pool_indices_kernel, dim=indices.shape, device=self.device),
+                KernelLauncher(gather_kernel, dim=indices.shape, device=self.device),
+                (
+                    to_vec2i(self.kernel_size, fill=1),
+                    to_vec2i(self.stride, fill=1),
+                    to_vec2i(self.padding, fill=0),
+                    to_vec2i(self.dilation, fill=1),
+                ),
+            ),
+        )
         # launch kernels
         input_view = contiguous(input).reshape(shape[:2] + view_prefix + shape[2:])
-        wp.launch(
-            max_pool_indices_kernel,
-            dim=indices.shape,
-            inputs=[
-                input_view,
-                to_vec2i(self.kernel_size, fill=1),
-                to_vec2i(self.stride, fill=1),
-                to_vec2i(self.padding, fill=0),
-                to_vec2i(self.dilation, fill=1),
-            ],
-            outputs=[indices],
-            device=self.device,
-            record_tape=False,
-        )
-        wp.launch(
-            gather_kernel, dim=indices.shape, inputs=[input_view, indices], outputs=[output_view], device=self.device
-        )
+        indices_launcher(inputs=(input_view, *window), outputs=(indices,), record_tape=False)
+        gather_launcher(inputs=(input_view, indices), outputs=(output_view,))
         return output
 
 

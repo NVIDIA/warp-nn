@@ -18,7 +18,7 @@ import warp as wp
 from warp_nn.initializers import kaiming_uniform
 from warp_nn.modules.module import Module
 from warp_nn.modules.parameter import Parameter
-from warp_nn.utils import KernelConfig, resolve_dim
+from warp_nn.utils import KernelConfig, KernelLauncher, resolve_dim
 
 from ._common import expand_tuple
 
@@ -162,6 +162,7 @@ class Conv1D(Module):
             self._initialize_parameters()
         # runtime variables
         self._output_cache = self.cache.group("output")
+        self._launch_cache = self.cache.group("launch")
         self._kernel = _create_kernels(
             self.config,
             include_bias=bias,
@@ -211,13 +212,16 @@ class Conv1D(Module):
         output = self._output_cache.get(
             key, lambda: wp.empty(shape, dtype=dtype, device=self.device, requires_grad=self.requires_grad)
         )
-        # launch kernel
-        wp.launch(
-            self._kernel,
-            dim=resolve_dim(config=self.config, shape=shape, tiled=False),
-            inputs=[input, self.weight.data, self.bias.data if self.bias else None],
-            outputs=[output],
-            device=self.device,
-            block_dim=self.config.block_dim,
+        # cache launcher
+        launcher = self._launch_cache.get(
+            key,
+            lambda: KernelLauncher(
+                self._kernel,
+                dim=resolve_dim(config=self.config, shape=shape, tiled=False),
+                device=self.device,
+                block_dim=self.config.block_dim,
+            ),
         )
+        # launch kernel
+        launcher(inputs=(input, self.weight.data, self.bias.data if self.bias else None), outputs=(output,))
         return output

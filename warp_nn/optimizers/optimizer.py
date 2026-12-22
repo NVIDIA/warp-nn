@@ -21,7 +21,7 @@ from abc import ABC, abstractmethod
 
 import warp as wp
 
-from warp_nn.utils import KernelConfig, ScopedCapture, get_kernel_config, parse_device, resolve_dim
+from warp_nn.utils import KernelConfig, KernelLauncher, ScopedCapture, get_kernel_config, parse_device, resolve_dim
 
 
 @wp.func
@@ -113,8 +113,22 @@ class Optimizer(ABC):
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
         pass
 
+    def _tiled_launchers(self, kernel: wp.Kernel, arrays: list[wp.array]) -> list[KernelLauncher]:
+        """Create the launchers of a tiled kernel over each of the (1D) arrays."""
+        return [
+            KernelLauncher(
+                kernel,
+                dim=resolve_dim(config=self._config, shape=array.shape, tiled=True),
+                device=self._device,
+                block_dim=self._config.block_dim,
+                tiled=True,
+            )
+            for array in arrays
+        ]
+
     def _configure_clip_by_total_norm(self, max_norm: float | None) -> None:
-        """Create the gradient clipping kernels for ``max_norm``, discarding the captured graphs (if any).
+        """Create the gradient clipping kernels (and their launchers) for ``max_norm``, discarding the captured graphs
+        (if any).
 
         The optimizers (re)create their step kernels, which clip the gradients (with :py:func:`_clip_by_norm_factor`)
         if ``max_norm`` is not None, when ``max_norm`` differs from the one they were created with.
@@ -127,31 +141,20 @@ class Optimizer(ABC):
         self._kernel_sum_squares, self._kernel_clip_by_total_norm = _create_clip_by_total_norm_kernels(
             self._config, max_norm=max_norm
         )
+        self._launchers_sum_squares = self._tiled_launchers(self._kernel_sum_squares, self._gradients)
+        self._launchers_clip_by_total_norm = self._tiled_launchers(self._kernel_clip_by_total_norm, self._gradients)
 
     def _launch_sum_squares(self) -> None:
         """Launch the kernels accumulating the sum of squares of all the gradients."""
         self._array_sum_squares.zero_()
-        for gradient in self._gradients:
-            wp.launch_tiled(
-                self._kernel_sum_squares,
-                dim=resolve_dim(config=self._config, shape=gradient.shape, tiled=True),
-                inputs=[gradient],
-                outputs=[self._array_sum_squares],
-                device=self._device,
-                block_dim=self._config.block_dim,
-            )
+        for launcher, gradient in zip(self._launchers_sum_squares, self._gradients):
+            launcher(inputs=(gradient,), outputs=(self._array_sum_squares,))
 
     def _launch_clip_by_total_norm(self) -> None:
         """Launch the gradient clipping kernels (without graph capture/replay) for the current `max_norm`."""
         self._launch_sum_squares()
-        for gradient in self._gradients:
-            wp.launch_tiled(
-                self._kernel_clip_by_total_norm,
-                dim=resolve_dim(config=self._config, shape=gradient.shape, tiled=True),
-                inputs=[gradient, self._array_sum_squares],
-                device=self._device,
-                block_dim=self._config.block_dim,
-            )
+        for launcher, gradient in zip(self._launchers_clip_by_total_norm, self._gradients):
+            launcher(inputs=(gradient, self._array_sum_squares))
 
     def clip_by_total_norm(self, max_norm: float | None, *, disable_graph: bool = False) -> None:
         """Clip (scaling down) parameters' gradients in-place by their total norm.

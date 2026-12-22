@@ -18,7 +18,7 @@ from __future__ import annotations
 import warp as wp
 
 from warp_nn.modules.module import Module
-from warp_nn.utils import contiguous
+from warp_nn.utils import KernelLauncher, contiguous
 
 from ._common import expand_tuple
 from ._pooling import avg_pool_kernel, output_size, to_vec2i, validate_arguments
@@ -47,6 +47,7 @@ class _AvgPool(Module):
         )
         # runtime variables
         self._output_cache = self.cache.group("output")
+        self._launch_cache = self.cache.group("launch")
 
     def _allocate_output(self, shape: tuple[int, ...], view_prefix: tuple[int, ...]) -> tuple[wp.array, wp.array]:
         """Allocate the output array and its 4D view, for the given input shape."""
@@ -71,19 +72,18 @@ class _AvgPool(Module):
         view_prefix = (1,) * (2 - spatial_dims)
         # cache output
         output, output_view = self._output_cache.get(shape, lambda: self._allocate_output(shape, view_prefix))
+        # cache launcher (and the window arguments, passed as the same objects at every call: not bound again)
+        launcher, window = self._launch_cache.get(
+            shape,
+            lambda: (
+                KernelLauncher(avg_pool_kernel, dim=output_view.shape, device=self.device),
+                (to_vec2i(self.kernel_size, fill=1), to_vec2i(self.stride, fill=1), to_vec2i(self.padding, fill=0)),
+            ),
+        )
         # launch kernel
-        wp.launch(
-            avg_pool_kernel,
-            dim=output_view.shape,
-            inputs=[
-                contiguous(input).reshape(shape[:2] + view_prefix + shape[2:]),
-                to_vec2i(self.kernel_size, fill=1),
-                to_vec2i(self.stride, fill=1),
-                to_vec2i(self.padding, fill=0),
-                self.count_include_pad,
-            ],
-            outputs=[output_view],
-            device=self.device,
+        launcher(
+            inputs=(contiguous(input).reshape(shape[:2] + view_prefix + shape[2:]), *window, self.count_include_pad),
+            outputs=(output_view,),
         )
         return output
 

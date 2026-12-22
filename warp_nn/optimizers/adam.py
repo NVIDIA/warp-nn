@@ -20,7 +20,7 @@ from typing import Any
 import warp as wp
 
 from warp_nn.optimizers.optimizer import Optimizer, _clip_by_norm_factor
-from warp_nn.utils import KernelConfig, ScopedCapture, resolve_dim
+from warp_nn.utils import KernelConfig, KernelLauncher, ScopedCapture
 
 
 def _create_kernels(
@@ -165,6 +165,15 @@ class Adam(Optimizer):
             decoupled_weight_decay=self._decoupled_weight_decay,
             max_norm=self._max_norm,
         )
+        self._launcher_prepare = KernelLauncher(
+            self._kernel_prepare,
+            dim=1,
+            device=self._device,
+            # same block_dim as the tiled step kernel (same module): Warp compiles a module once per block_dim,
+            # and compiling the tiled kernel with a block_dim of 1 is extremely slow on CUDA
+            block_dim=self._config.block_dim,
+        )
+        self._launchers_step = self._tiled_launchers(self._kernel_step, self._parameters)
 
     def step(self, *, lr: float | None = None) -> None:
         """Perform an optimization step to update parameters.
@@ -184,30 +193,20 @@ class Adam(Optimizer):
             with ScopedCapture(device=self.device, enabled=self._device.is_cuda and not self._disable_graph) as capture:
                 if self._max_norm is not None:
                     self._launch_sum_squares()
-                wp.launch(
-                    self._kernel_prepare,
-                    dim=1,
-                    inputs=[
+                self._launcher_prepare(
+                    inputs=(
                         self._lr,
                         self._array_sum_squares,
                         1.0 - self._betas[0],
                         1.0 - self._betas[1],
                         self._bias_corrections,
                         self._scalars,
-                    ],
-                    device=self._device,
-                    # same block_dim as the tiled step kernel (same module): Warp compiles a module once per block_dim,
-                    # and compiling the tiled kernel with a block_dim of 1 is extremely slow on CUDA
-                    block_dim=self._config.block_dim,
-                )
-                for parameters, gradients, m1, m2 in zip(self._parameters, self._gradients, self._m1, self._m2):
-                    wp.launch_tiled(
-                        self._kernel_step,
-                        dim=resolve_dim(config=self._config, shape=parameters.shape, tiled=True),
-                        inputs=[parameters, gradients, m1, m2, self._scalars],
-                        device=self._device,
-                        block_dim=self._config.block_dim,
                     )
+                )
+                for launcher, parameters, gradients, m1, m2 in zip(
+                    self._launchers_step, self._parameters, self._gradients, self._m1, self._m2
+                ):
+                    launcher(inputs=(parameters, gradients, m1, m2, self._scalars))
             self._graph_step = capture.graph
         if self._graph_step is not None:
             wp.capture_launch(self._graph_step)

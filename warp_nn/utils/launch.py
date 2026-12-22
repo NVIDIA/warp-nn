@@ -62,9 +62,10 @@ class KernelLauncher:
         Calling it is equivalent to launching the kernel with :py:func:`warp.launch` (or
         :py:func:`warp.launch_tiled`), with the arguments of the call. The first call records the launch (and launches
         it), which is replayed afterwards, binding only the arguments that changed (arrays by the kernel parameter
-        they make, and ``int``, ``float`` and ``bool`` values by value). It is launched as usual when it is empty, or
-        when Warp's launch-time debugging aids (e.g. ``wp.config.verify_cuda``) or array function overrides
-        (``wp.config.enable_array_function_overrides``) are enabled.
+        they make, ``int``, ``float`` and ``bool`` values by value, and other values, such as Warp vectors, by
+        identity: pass the same object at every call to avoid binding it again). It is launched as usual when it is
+        empty, or when Warp's launch-time debugging aids (e.g. ``wp.config.verify_cuda``) or array function
+        overrides (``wp.config.enable_array_function_overrides``) are enabled.
 
         .. important::
 
@@ -201,7 +202,9 @@ def _is_bound(value: Any, bound: Any, packed: Any) -> bool:
         return value == bound and math.copysign(1.0, value) == math.copysign(1.0, bound)  # -0.0 is not 0.0
     if kind is int or kind is bool:
         return value == bound
-    return False  # other values (e.g. Warp vectors and structs, which are mutable) are bound again
+    # other values (e.g. Warp vectors) packed as they are: the launch reads the object (its current contents), so
+    # the same object is still bound; other objects (even with the same contents) are bound again
+    return value is packed
 
 
 def _grad_ptr(array: wp.array) -> int | None:

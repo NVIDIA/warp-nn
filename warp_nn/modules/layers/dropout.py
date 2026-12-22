@@ -21,7 +21,7 @@ import numpy as np
 import warp as wp
 
 from warp_nn.modules.module import Module
-from warp_nn.utils import contiguous
+from warp_nn.utils import KernelLauncher, contiguous
 
 
 # The seed lives on the device and is incremented by a kernel (rather than passed as a launch argument),
@@ -80,6 +80,7 @@ class Dropout(Module):
         self._p = p
         # runtime variables
         self._output_cache = self.cache.group("output")
+        self._launch_cache = self.cache.group("launch")
         self._seed = wp.array([np.random.randint(0, 2**32, dtype=np.uint32)], dtype=wp.uint32, device=self.device)
 
     @property
@@ -103,6 +104,13 @@ class Dropout(Module):
         mask = wp.empty(output.size, dtype=dtype, device=self.device)
         return output, output.flatten(), mask
 
+    def _launchers(self, size: int, dtype: type) -> tuple[KernelLauncher, KernelLauncher]:
+        """Create the launchers of the mask and mask application kernels."""
+        return (
+            KernelLauncher(_MASK_KERNELS[dtype], dim=size, device=self.device),
+            KernelLauncher(_APPLY_MASK_KERNELS[dtype], dim=size, device=self.device),
+        )
+
     def __call__(self, input: wp.array) -> wp.array:
         """Forward pass of the module.
 
@@ -122,22 +130,15 @@ class Dropout(Module):
         key = (shape, dtype)
         # cache output and mask
         output, output_view, mask = self._output_cache.get(key, lambda: self._allocate_output(shape, dtype))
+        # cache launchers
+        mask_launcher, apply_mask_launcher = self._launch_cache.get(key, lambda: self._launchers(mask.size, dtype))
+        # the seed increment does not depend on the input (a single launcher)
+        increment_seed_launcher = self._launch_cache.get(
+            "seed", lambda: KernelLauncher(_increment_seed_kernel, dim=1, device=self.device)
+        )
         # launch kernels
         scale = 0.0 if self._p == 1.0 else 1.0 / (1.0 - self._p)
-        wp.launch(
-            _MASK_KERNELS[dtype],
-            dim=mask.size,
-            inputs=[self._seed, self._p, scale],
-            outputs=[mask],
-            device=self.device,
-            record_tape=False,
-        )
-        wp.launch(_increment_seed_kernel, dim=1, inputs=[self._seed], device=self.device, record_tape=False)
-        wp.launch(
-            _APPLY_MASK_KERNELS[dtype],
-            dim=mask.size,
-            inputs=[contiguous(input).flatten(), mask],
-            outputs=[output_view],
-            device=self.device,
-        )
+        mask_launcher(inputs=(self._seed, self._p, scale), outputs=(mask,), record_tape=False)
+        increment_seed_launcher(inputs=(self._seed,), record_tape=False)
+        apply_mask_launcher(inputs=(contiguous(input).flatten(), mask), outputs=(output_view,))
         return output

@@ -20,7 +20,7 @@ import math
 import warp as wp
 
 from warp_nn.modules.module import Module
-from warp_nn.utils import contiguous
+from warp_nn.utils import KernelLauncher, contiguous
 
 
 # The input is viewed as a 3D array (outer, dim, inner) and reduced along its second dimension.
@@ -86,6 +86,7 @@ class SoftmaxBase(Module):
         self._dim = dim
         # runtime variables
         self._output_cache = self.cache.group("output")
+        self._launch_cache = self.cache.group("launch")
         self._output_kernels = output_kernels
 
     @property
@@ -103,6 +104,17 @@ class SoftmaxBase(Module):
         maximum = wp.empty(reduced_shape, dtype=accumulation_dtype, device=self.device)
         total = wp.empty(reduced_shape, dtype=accumulation_dtype, device=self.device, requires_grad=self.requires_grad)
         return output, output.reshape(view_shape), maximum, total
+
+    def _launchers(
+        self, view_shape: tuple[int, int, int], dtype: type
+    ) -> tuple[KernelLauncher, KernelLauncher, KernelLauncher]:
+        """Create the launchers of the maximum, sum of exponentials and output kernels."""
+        reduced_dim = (view_shape[0], view_shape[2])
+        return (
+            KernelLauncher(_MAX_KERNELS[dtype], dim=reduced_dim, device=self.device),
+            KernelLauncher(_SUM_EXP_KERNELS[dtype], dim=reduced_dim, device=self.device),
+            KernelLauncher(self._output_kernels[dtype], dim=view_shape, device=self.device),
+        )
 
     def __call__(self, input: wp.array) -> wp.array:
         """Forward pass of the activation function.
@@ -131,29 +143,13 @@ class SoftmaxBase(Module):
         )
         if output.size == 0:
             return output
+        # cache launchers
+        max_launcher, sum_exp_launcher, output_launcher = self._launch_cache.get(
+            key, lambda: self._launchers(view_shape, dtype)
+        )
         # launch kernels
         input_view = contiguous(input).reshape(view_shape)
-        reduced_dim = (view_shape[0], view_shape[2])
-        wp.launch(
-            _MAX_KERNELS[dtype],
-            dim=reduced_dim,
-            inputs=[input_view],
-            outputs=[maximum],
-            device=self.device,
-            record_tape=False,
-        )
-        wp.launch(
-            _SUM_EXP_KERNELS[dtype],
-            dim=reduced_dim,
-            inputs=[input_view, maximum],
-            outputs=[total],
-            device=self.device,
-        )
-        wp.launch(
-            self._output_kernels[dtype],
-            dim=view_shape,
-            inputs=[input_view, maximum, total],
-            outputs=[output_view],
-            device=self.device,
-        )
+        max_launcher(inputs=(input_view,), outputs=(maximum,), record_tape=False)
+        sum_exp_launcher(inputs=(input_view, maximum), outputs=(total,))
+        output_launcher(inputs=(input_view, maximum, total), outputs=(output_view,))
         return output
