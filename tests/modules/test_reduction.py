@@ -25,7 +25,7 @@ import numpy as np
 import warp as wp
 
 import warp_nn.nn as nn
-from warp_nn.modules._impl.reduce_module import (
+from warp_nn.modules._bases.reduction import (
     Layout,
     ReduceModule,
     create_reduce_kernels,

@@ -21,6 +21,7 @@ import warp as wp
 from warp_nn.optimizers import SGD, Adam
 
 from .. import utilities
+from .common import DEVICE_AND_DISABLE_GRAPH
 
 
 def _create_parameters(gradients: list[np.ndarray], device: str) -> list[wp.array]:
@@ -42,8 +43,7 @@ def _clip(gradients: list[np.ndarray], max_norm: float) -> list[np.ndarray]:
 
 
 # test-specific parameters
-@pytest.mark.parametrize("disable_graph", [True, False])
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("device, disable_graph", DEVICE_AND_DISABLE_GRAPH)
 def test_clip_by_total_norm(capsys, device, disable_graph):
     if not utilities.is_device_available(device):
         pytest.skip(f"Device '{device}' is not available")
@@ -66,8 +66,7 @@ def test_clip_by_total_norm(capsys, device, disable_graph):
 
 
 # test-specific parameters
-@pytest.mark.parametrize("disable_graph", [True, False])
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("device, disable_graph", DEVICE_AND_DISABLE_GRAPH)
 def test_clip_by_total_norm_and_step(capsys, device, disable_graph):
     if not utilities.is_device_available(device):
         pytest.skip(f"Device '{device}' is not available")
@@ -114,8 +113,7 @@ def test_clip_by_total_norm_external_capture(capsys):
 
 
 # test-specific parameters
-@pytest.mark.parametrize("disable_graph", [True, False])
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("device, disable_graph", DEVICE_AND_DISABLE_GRAPH)
 @pytest.mark.parametrize("initial_max_norm", [0.5, None])
 def test_clip_by_total_norm_disabled(capsys, monkeypatch, device, disable_graph, initial_max_norm):
     if not utilities.is_device_available(device):
@@ -182,9 +180,8 @@ def test_step_single_block_dim(capsys, optimizer_class, disable_graph, max_norm)
 
 
 @pytest.mark.parametrize("max_norm", [None, 1.0])
-@pytest.mark.parametrize("disable_graph", [True, False])
 @pytest.mark.parametrize("optimizer_class", [Adam, SGD])
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("device, disable_graph", DEVICE_AND_DISABLE_GRAPH)
 def test_launches_replayed(capsys, monkeypatch, device, optimizer_class, disable_graph, max_norm):
     if not utilities.is_device_available(device):
         pytest.skip(f"Device '{device}' is not available")

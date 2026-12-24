@@ -22,7 +22,7 @@ import numpy as np
 import warp as wp
 
 import warp_nn.nn as nn
-from warp_nn.modules._impl.recurrent_module import can_store_final_states
+from warp_nn.modules._bases.recurrent import can_store_final_states
 from warp_nn.utils import cache
 
 from .. import utilities

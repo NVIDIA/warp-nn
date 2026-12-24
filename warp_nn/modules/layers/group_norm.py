@@ -15,7 +15,7 @@
 
 import warp as wp
 
-from warp_nn.modules._impl.normalization_module import ChannelNormalization
+from warp_nn.modules._bases.normalization import ChannelNormalization
 
 
 class GroupNorm(ChannelNormalization):

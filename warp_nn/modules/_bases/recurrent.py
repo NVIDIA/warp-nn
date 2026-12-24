@@ -32,7 +32,7 @@ import functools
 import warp as wp
 
 from warp_nn.initializers import kaiming_uniform
-from warp_nn.modules._impl.gemm import reduction_chunk
+from warp_nn.modules._common.gemm import reduction_chunk
 from warp_nn.modules.module import Module
 from warp_nn.modules.parameter import Parameter
 from warp_nn.utils import AdaptationPolicy, KernelLauncher, copy, overlap, resolve_dim

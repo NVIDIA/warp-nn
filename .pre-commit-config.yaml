@@ -5,6 +5,7 @@ repos:
     - id: check-ast
     - id: check-case-conflict
     - id: check-docstring-first
+      exclude: ^warp_nn/utils/dtypes\.py$  # docstrings of the constants
     - id: check-json
     - id: check-merge-conflict
     - id: check-toml

@@ -20,12 +20,6 @@ import warp as wp
 from warp_nn.utils import KernelConfig
 
 
-BOOL_DTYPES = (wp.bool,)
-FLOAT_DTYPES = (wp.float16, wp.float32, wp.float64)
-INT_DTYPES = (wp.int8, wp.int16, wp.int32, wp.int64, wp.uint8, wp.uint16, wp.uint32, wp.uint64)
-ALL_DTYPES = (*BOOL_DTYPES, *FLOAT_DTYPES, *INT_DTYPES)
-
-
 # Element-wise operations are user functions (even if they only call a builtin), since tile_map can't differentiate
 # builtins whose adjoint requires the forward output (e.g. wp.exp).
 #
@@ -38,15 +32,6 @@ ALL_DTYPES = (*BOOL_DTYPES, *FLOAT_DTYPES, *INT_DTYPES)
 # Like every warp-nn kernel, they are compiled without the grid-stride loop (grid_stride=False): kernels are launched
 # with one thread per launch index (no max_blocks), so the loop never iterates, and removing it lowers the per-thread
 # overhead and register pressure. Launching them with max_blocks > 0 on CUDA devices raises an error.
-
-
-@wp.func
-def log1p(x: Any):
-    # log(1 + x), accurate for small |x| (Goldberg's trick, since Warp has no log1p). x must be finite
-    w = x.dtype(1.0) + x
-    if w == x.dtype(1.0):
-        return x
-    return x * (wp.log(w) / (w - x.dtype(1.0)))
 
 
 class OverloadedKernels(dict):

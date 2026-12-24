@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import warp as wp
 
-from warp_nn.modules._impl.normalization_module import ChannelNormalization, Launchers
+from warp_nn.modules._bases.normalization import ChannelNormalization, Launchers
 from warp_nn.modules.buffer import Buffer
 from warp_nn.utils import KernelLauncher
 

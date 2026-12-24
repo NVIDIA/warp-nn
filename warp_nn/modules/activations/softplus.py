@@ -17,8 +17,8 @@ from typing import Any
 
 import warp as wp
 
-from warp_nn.modules._impl.elementwise_module import UnaryModule
-from warp_nn.modules._impl.kernel_factory import log1p
+from warp_nn.modules._bases.elementwise import UnaryModule
+from warp_nn.modules._common.functions import log1p
 
 
 def _create_function(*, beta: float, threshold: float):

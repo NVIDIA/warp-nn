@@ -22,7 +22,7 @@ import numpy as np
 import warp as wp
 
 import warp_nn.nn as nn
-from warp_nn.modules._impl.normalization_module import Layout
+from warp_nn.modules._bases.normalization import Layout
 from warp_nn.utils import cache
 
 from .. import utilities

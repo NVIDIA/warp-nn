@@ -14,7 +14,7 @@
 # limitations under the License.
 
 """Base classes of the element-wise modules, applying the tiled kernels of
-:py:func:`~warp_nn.modules._impl.kernel_factory.create_elementwise_kernels`.
+:py:func:`~warp_nn.modules._common.kernel_factory.create_elementwise_kernels`.
 
 The output has the same shape as the inputs, and the same data type unless another one is given (e.g. comparisons into
 Boolean arrays). The operations are differentiable only if all their arrays are floating-point.
@@ -30,9 +30,10 @@ import functools
 
 import warp as wp
 
-from warp_nn.modules._impl.kernel_factory import FLOAT_DTYPES, create_elementwise_kernels, is_differentiable
+from warp_nn.modules._common.kernel_factory import create_elementwise_kernels, is_differentiable
 from warp_nn.modules.module import Module
 from warp_nn.utils import KernelLauncher, resolve_dim
+from warp_nn.utils.dtypes import FLOAT_DTYPES
 
 
 class _ElementwiseModule(Module):

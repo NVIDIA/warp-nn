@@ -17,11 +17,49 @@ from __future__ import annotations
 
 import warp as wp
 
+from warp_nn.modules._common.arguments import expand_tuple
+from warp_nn.modules._common.pooling import output_size, to_vec2i, validate_arguments
 from warp_nn.modules.module import Module
 from warp_nn.utils import KernelLauncher, contiguous
 
-from ._common import expand_tuple
-from ._pooling import avg_pool_kernel, output_size, to_vec2i, validate_arguments
+
+# The kernel operates on 4D (batch, channels, height, width) arrays: 1D pooling uses a height of 1.
+
+
+@wp.kernel(grid_stride=False)
+def _avg_pool_kernel(
+    input: wp.array4d[float],
+    kernel_size: wp.vec2i,
+    stride: wp.vec2i,
+    padding: wp.vec2i,
+    count_include_pad: bool,
+    output: wp.array4d[float],
+):
+    n, c, oh, ow = wp.tid()
+    height = input.shape[2]
+    width = input.shape[3]
+    # window bounds, including the padding (but not the overhang of the windows added by the ceil mode)
+    h0 = oh * stride[0] - padding[0]
+    w0 = ow * stride[1] - padding[1]
+    h1 = wp.min(h0 + kernel_size[0], height + padding[0])
+    w1 = wp.min(w0 + kernel_size[1], width + padding[1])
+    padded_count = (h1 - h0) * (w1 - w0)
+    # window bounds, excluding the padding
+    h0 = wp.max(h0, 0)
+    w0 = wp.max(w0, 0)
+    h1 = wp.min(h1, height)
+    w1 = wp.min(w1, width)
+    total = float(0.0)
+    for h in range(h0, h1):
+        for w in range(w0, w1):
+            total += input[n, c, h, w]
+    count = (h1 - h0) * (w1 - w0)
+    if count_include_pad:
+        count = padded_count
+    if h0 < h1 and w0 < w1:
+        output[n, c, oh, ow] = total / float(count)
+    else:
+        output[n, c, oh, ow] = 0.0
 
 
 class _AvgPool(Module):
@@ -76,7 +114,7 @@ class _AvgPool(Module):
         launcher, window = self._launch_cache.get(
             shape,
             lambda: (
-                KernelLauncher(avg_pool_kernel, dim=output_view.shape, device=self.device),
+                KernelLauncher(_avg_pool_kernel, dim=output_view.shape, device=self.device),
                 (to_vec2i(self.kernel_size, fill=1), to_vec2i(self.stride, fill=1), to_vec2i(self.padding, fill=0)),
             ),
         )

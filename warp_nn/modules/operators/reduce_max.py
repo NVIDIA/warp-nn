@@ -19,8 +19,8 @@ import functools
 
 import warp as wp
 
-from warp_nn.modules._impl.kernel_factory import FLOAT_DTYPES, INT_DTYPES
-from warp_nn.modules._impl.reduce_module import ReduceModule
+from warp_nn.modules._bases.reduction import ReduceModule
+from warp_nn.utils.dtypes import FLOAT_DTYPES, INT_DTYPES
 
 
 @functools.cache

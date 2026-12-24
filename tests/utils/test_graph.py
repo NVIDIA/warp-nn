@@ -43,7 +43,9 @@ def test_capture(capsys, capture_mode):
     if not is_device_available("cuda"):
         pytest.skip("Device 'cuda' is not available")
     x = wp.zeros(4, dtype=float, device="cuda")
-    with ScopedCapture(device="cuda", force_module_load=True, capture_mode=capture_mode) as capture:
+    # load only this module: `force_module_load=True` compiles all the modules defined so far by the test session
+    wp.load_module(__name__, device="cuda")
+    with ScopedCapture(device="cuda", force_module_load=False, capture_mode=capture_mode) as capture:
         wp.launch(_increment, dim=x.shape, inputs=[x], device="cuda")
     assert capture.graph is not None
     # the captured launch only runs on replay

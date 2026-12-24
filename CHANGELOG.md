@@ -16,6 +16,7 @@
 - Add named groups to the modules' cache (`Cache.group`), to cache different kinds of data under the same keys
 - Add `KernelLauncher` (`warp_nn.utils`), to replay a kernel launch (`warp.Launch`) with a fraction of the host
   overhead of `wp.launch`/`wp.launch_tiled`, binding only the arguments that changed
+- Add the groups of data types (`warp_nn.utils.dtypes`): `BOOL_DTYPES`, `FLOAT_DTYPES`, `INT_DTYPES` and `ALL_DTYPES`
 
 ### Changed
 - Update the minimum required Warp version to 1.19.0

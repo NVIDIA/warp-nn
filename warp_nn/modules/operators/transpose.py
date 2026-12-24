@@ -17,9 +17,9 @@ from collections.abc import Sequence
 
 import warp as wp
 
-from warp_nn.modules._impl.kernel_factory import ALL_DTYPES
 from warp_nn.modules.module import Module
 from warp_nn.utils import copy, overlap
+from warp_nn.utils.dtypes import ALL_DTYPES
 
 
 class Transpose(Module):

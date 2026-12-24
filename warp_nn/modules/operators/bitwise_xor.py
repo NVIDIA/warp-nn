@@ -17,8 +17,8 @@ from typing import Any
 
 import warp as wp
 
-from warp_nn.modules._impl.elementwise_module import BinaryModule
-from warp_nn.modules._impl.kernel_factory import INT_DTYPES
+from warp_nn.modules._bases.elementwise import BinaryModule
+from warp_nn.utils.dtypes import INT_DTYPES
 
 
 def _create_function():

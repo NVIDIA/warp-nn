@@ -18,7 +18,7 @@ from __future__ import annotations
 import numpy as np
 import warp as wp
 
-from warp_nn.modules._impl.normalization_module import TrailingNormalization
+from warp_nn.modules._bases.normalization import TrailingNormalization
 
 
 class RMSNorm(TrailingNormalization):

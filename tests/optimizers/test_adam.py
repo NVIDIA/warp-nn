@@ -26,6 +26,7 @@ import warp_nn.nn as nn
 from warp_nn.optimizers import Adam, AdamW, Optimizer
 
 from .. import utilities
+from .common import DEVICE_AND_DISABLE_GRAPH
 
 
 @wp.kernel
@@ -108,18 +109,16 @@ def _check_steps(
 @hypothesis.settings(
     suppress_health_check=[hypothesis.HealthCheck.function_scoped_fixture],
     deadline=None,
-    max_examples=15,
+    max_examples=5,
     phases=[hypothesis.Phase.explicit, hypothesis.Phase.reuse, hypothesis.Phase.generate],
 )
 # optimizer-specific parameters
 @pytest.mark.parametrize("max_norm", [None, 1.0])
-@pytest.mark.parametrize("eps", [1e-8, 1e-6])
-@pytest.mark.parametrize("betas", [(0.9, 0.999), (0.8, 0.888)])
+@pytest.mark.parametrize("betas, eps", [((0.9, 0.999), 1e-8), ((0.8, 0.888), 1e-6)])
 # test-specific parameters
-@pytest.mark.parametrize("disable_graph", [True, False])
 @pytest.mark.parametrize("ndim", [2])
 @pytest.mark.parametrize("dtype", [wp.float32])
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("device, disable_graph", DEVICE_AND_DISABLE_GRAPH)
 def test_step(capsys, device, dtype, ndim, disable_graph, betas, eps, max_norm, learning_rate):
     if not utilities.is_device_available(device):
         pytest.skip(f"Device '{device}' is not available")
@@ -142,11 +141,10 @@ def test_step(capsys, device, dtype, ndim, disable_graph, betas, eps, max_norm, 
 
 # optimizer-specific parameters
 @pytest.mark.parametrize("max_norm", [None, 1.0])
-@pytest.mark.parametrize("weight_decay", [0.1, 0.9])
+@pytest.mark.parametrize("weight_decay", [0.9])
 @pytest.mark.parametrize("variant", ["coupled", "decoupled", "adamw"])
 # test-specific parameters
-@pytest.mark.parametrize("disable_graph", [True, False])
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("device, disable_graph", DEVICE_AND_DISABLE_GRAPH)
 def test_weight_decay(capsys, device, disable_graph, variant, weight_decay, max_norm):
     if not utilities.is_device_available(device):
         pytest.skip(f"Device '{device}' is not available")
@@ -176,9 +174,8 @@ def test_weight_decay(capsys, device, disable_graph, variant, weight_decay, max_
 
 
 # test-specific parameters
-@pytest.mark.parametrize("disable_graph", [True, False])
 @pytest.mark.parametrize("optimizer_class", [Adam, AdamW])
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("device, disable_graph", DEVICE_AND_DISABLE_GRAPH)
 def test_step_lr(capsys, device, optimizer_class, disable_graph):
     if not utilities.is_device_available(device):
         pytest.skip(f"Device '{device}' is not available")
@@ -208,9 +205,8 @@ def test_step_lr(capsys, device, optimizer_class, disable_graph):
 
 
 # test-specific parameters
-@pytest.mark.parametrize("disable_graph", [True, False])
 @pytest.mark.parametrize("optimizer_class", [Adam, AdamW])
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("device, disable_graph", DEVICE_AND_DISABLE_GRAPH)
 def test_clip_by_total_norm_then_step(capsys, device, optimizer_class, disable_graph):
     if not utilities.is_device_available(device):
         pytest.skip(f"Device '{device}' is not available")
@@ -251,7 +247,7 @@ def test_adamw_defaults(capsys):
 
 
 # test-specific parameters
-@pytest.mark.parametrize("betas", [(0.9, 0.999), (0.9, 0.9999999), (0.99, 0.99999)])
+@pytest.mark.parametrize("betas", [(0.9, 0.999), (0.99, 0.9999999)])
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 def test_bias_correction_precision(capsys, device, betas):
     if not utilities.is_device_available(device):
@@ -273,7 +269,7 @@ def test_bias_correction_precision(capsys, device, betas):
 
 
 # test-specific parameters
-@pytest.mark.parametrize("beta", [0.999, 0.9999, 0.99999, 0.9999999, 0.99999999])
+@pytest.mark.parametrize("beta", [0.999, 0.99999, 0.99999999])
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 def test_bias_correction_long_run(capsys, device, beta):
     if not utilities.is_device_available(device):

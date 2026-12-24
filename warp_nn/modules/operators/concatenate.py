@@ -20,9 +20,10 @@ import math
 
 import warp as wp
 
-from warp_nn.modules._impl.kernel_factory import FLOAT_DTYPES, INT_DTYPES, OverloadedKernels, create_elementwise_kernels
+from warp_nn.modules._common.kernel_factory import OverloadedKernels, create_elementwise_kernels
 from warp_nn.modules.module import Module
 from warp_nn.utils import KernelConfig, KernelLauncher, resolve_dim
+from warp_nn.utils.dtypes import FLOAT_DTYPES, INT_DTYPES
 
 
 def _create_function():

@@ -15,7 +15,7 @@
 
 import warp as wp
 
-from warp_nn.modules._impl.recurrent_module import RecurrentLayer
+from warp_nn.modules._bases.recurrent import RecurrentLayer
 
 from .rnn_cell import _create_kernels
 

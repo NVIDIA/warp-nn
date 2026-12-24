@@ -15,8 +15,8 @@
 
 import warp as wp
 
-from warp_nn.modules._impl.gemm import tile_transposed_dual_gemm_2d
-from warp_nn.modules._impl.recurrent_module import RecurrentCell
+from warp_nn.modules._bases.recurrent import RecurrentCell
+from warp_nn.modules._common.gemm import tile_transposed_dual_gemm_2d
 from warp_nn.utils import KernelConfig
 
 

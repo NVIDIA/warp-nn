@@ -17,7 +17,7 @@ from typing import Any, Literal
 
 import warp as wp
 
-from warp_nn.modules._impl.elementwise_module import UnaryModule
+from warp_nn.modules._bases.elementwise import UnaryModule
 
 
 @wp.func

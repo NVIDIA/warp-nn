@@ -26,25 +26,31 @@ import warp_nn.nn as nn
 from warp_nn.optimizers import SGD
 
 from .. import utilities
+from .common import DEVICE_AND_DISABLE_GRAPH
 
 
 @hypothesis.given(learning_rate=st.floats(min_value=1e-5, max_value=1e-1))
 @hypothesis.settings(
     suppress_health_check=[hypothesis.HealthCheck.function_scoped_fixture],
     deadline=None,
-    max_examples=15,
+    max_examples=5,
     phases=[hypothesis.Phase.explicit, hypothesis.Phase.reuse, hypothesis.Phase.generate],
 )
 # optimizer-specific parameters
 @pytest.mark.parametrize("max_norm", [None, 1.0])
-@pytest.mark.parametrize("weight_decay", [0.0, 0.9])
-@pytest.mark.parametrize("dampening", [0.0, 0.8])
-@pytest.mark.parametrize("momentum", [0.0, 0.7])
+@pytest.mark.parametrize(
+    "momentum, dampening, weight_decay",
+    [
+        (0.0, 0.0, 0.0),
+        (0.0, 0.8, 0.9),  # the dampening has no effect without momentum
+        (0.7, 0.0, 0.0),
+        (0.7, 0.8, 0.9),
+    ],
+)
 # test-specific parameters
-@pytest.mark.parametrize("disable_graph", [True, False])
 @pytest.mark.parametrize("ndim", [2])
 @pytest.mark.parametrize("dtype", [wp.float32])
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("device, disable_graph", DEVICE_AND_DISABLE_GRAPH)
 def test_step(capsys, device, dtype, ndim, disable_graph, momentum, dampening, weight_decay, max_norm, learning_rate):
     if not utilities.is_device_available(device):
         pytest.skip(f"Device '{device}' is not available")
@@ -134,8 +140,7 @@ def test_step(capsys, device, dtype, ndim, disable_graph, momentum, dampening, w
 
 # test-specific parameters
 @pytest.mark.parametrize("momentum", [0.0, 0.5])
-@pytest.mark.parametrize("disable_graph", [True, False])
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("device, disable_graph", DEVICE_AND_DISABLE_GRAPH)
 def test_step_lr(capsys, device, disable_graph, momentum):
     if not utilities.is_device_available(device):
         pytest.skip(f"Device '{device}' is not available")

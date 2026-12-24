@@ -16,11 +16,10 @@
 import warp as wp
 
 from warp_nn.initializers import kaiming_uniform
+from warp_nn.modules._common.arguments import expand_tuple
 from warp_nn.modules.module import Module
 from warp_nn.modules.parameter import Parameter
 from warp_nn.utils import KernelConfig, KernelLauncher, resolve_dim
-
-from ._common import expand_tuple
 
 
 def _create_kernels(

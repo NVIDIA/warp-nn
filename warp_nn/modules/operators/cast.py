@@ -19,8 +19,8 @@ import functools
 
 import warp as wp
 
-from warp_nn.modules._impl.elementwise_module import UnaryModule
-from warp_nn.modules._impl.kernel_factory import ALL_DTYPES
+from warp_nn.modules._bases.elementwise import UnaryModule
+from warp_nn.utils.dtypes import ALL_DTYPES
 
 
 @functools.cache  # the same function for each number of dimensions: the generic kernels are defined by function

@@ -17,11 +17,52 @@ from __future__ import annotations
 
 import warp as wp
 
+from warp_nn.modules._common.arguments import expand_tuple
+from warp_nn.modules._common.pooling import output_size, to_vec2i, validate_arguments
 from warp_nn.modules.module import Module
 from warp_nn.utils import KernelLauncher, contiguous
 
-from ._common import expand_tuple
-from ._pooling import gather_kernel, max_pool_indices_kernel, output_size, to_vec2i, validate_arguments
+
+# The kernels operate on 4D (batch, channels, height, width) arrays: 1D pooling uses a height of 1.
+# Max pooling first finds the index of the maximum of each window (outside of the tape),
+# and then gathers the maximum values, so that the gradient is routed to the selected elements only.
+
+
+@wp.kernel(grid_stride=False, enable_backward=False)
+def _max_pool_indices_kernel(
+    input: wp.array4d[float],
+    kernel_size: wp.vec2i,
+    stride: wp.vec2i,
+    padding: wp.vec2i,
+    dilation: wp.vec2i,
+    indices: wp.array4d[wp.int32],  # flattened (height * width) index of the maximum, or -1 for empty windows
+):
+    n, c, oh, ow = wp.tid()
+    height = input.shape[2]
+    width = input.shape[3]
+    maximum = float(0.0)
+    index = int(-1)
+    for kh in range(kernel_size[0]):
+        h = oh * stride[0] - padding[0] + kh * dilation[0]
+        if h >= 0 and h < height:
+            for kw in range(kernel_size[1]):
+                w = ow * stride[1] - padding[1] + kw * dilation[1]
+                if w >= 0 and w < width:
+                    value = input[n, c, h, w]
+                    if index < 0 or value > maximum or wp.isnan(value):
+                        maximum = value
+                        index = h * width + w
+    indices[n, c, oh, ow] = index
+
+
+@wp.kernel(grid_stride=False)
+def _gather_kernel(input: wp.array4d[float], indices: wp.array4d[wp.int32], output: wp.array4d[float]):
+    n, c, oh, ow = wp.tid()
+    index = indices[n, c, oh, ow]
+    if index >= 0:
+        output[n, c, oh, ow] = input[n, c, index // input.shape[3], index % input.shape[3]]
+    else:
+        output[n, c, oh, ow] = -wp.inf
 
 
 class _MaxPool(Module):
@@ -80,8 +121,8 @@ class _MaxPool(Module):
         indices_launcher, gather_launcher, window = self._launch_cache.get(
             shape,
             lambda: (
-                KernelLauncher(max_pool_indices_kernel, dim=indices.shape, device=self.device),
-                KernelLauncher(gather_kernel, dim=indices.shape, device=self.device),
+                KernelLauncher(_max_pool_indices_kernel, dim=indices.shape, device=self.device),
+                KernelLauncher(_gather_kernel, dim=indices.shape, device=self.device),
                 (
                     to_vec2i(self.kernel_size, fill=1),
                     to_vec2i(self.stride, fill=1),

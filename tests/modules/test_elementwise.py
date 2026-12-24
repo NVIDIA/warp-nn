@@ -22,15 +22,10 @@ import functools
 import numpy as np
 import warp as wp
 
-from warp_nn.modules._impl.elementwise_module import BinaryModule, TernaryModule, UnaryModule
-from warp_nn.modules._impl.kernel_factory import (
-    FLOAT_DTYPES,
-    INT_DTYPES,
-    create_elementwise_kernels,
-    define_tiled_kernels,
-    is_differentiable,
-)
+from warp_nn.modules._bases.elementwise import BinaryModule, TernaryModule, UnaryModule
+from warp_nn.modules._common.kernel_factory import create_elementwise_kernels, define_tiled_kernels, is_differentiable
 from warp_nn.utils import cache, get_kernel_config
+from warp_nn.utils.dtypes import FLOAT_DTYPES, INT_DTYPES
 
 from ..utilities import is_device_available
 

@@ -6,6 +6,7 @@ Utils
 
     Cache <utils/cache>
     Kernel Configuration <utils/config>
+    Data Types <utils/dtypes>
     Device <utils/device>
     Graph <utils/graph>
     Launch <utils/launch>

@@ -20,7 +20,8 @@ import warp as wp
 from warp_nn.modules.module import Module
 from warp_nn.utils import KernelLauncher, contiguous
 
-from ._pooling import avg_pool_kernel, gather_kernel, max_pool_indices_kernel
+from .avg_pool import _avg_pool_kernel
+from .max_pool import _gather_kernel, _max_pool_indices_kernel
 
 
 # The spatial dimensions are pooled with a single window over a (batch, channels, 1, spatial size) view of the input.
@@ -78,7 +79,7 @@ class GlobalAvgPool(Module):
         # cache launcher (and the window arguments)
         launcher, window = self._launch_cache.get(
             shape,
-            lambda: (KernelLauncher(avg_pool_kernel, dim=output_view.shape, device=self.device), _window(view_shape)),
+            lambda: (KernelLauncher(_avg_pool_kernel, dim=output_view.shape, device=self.device), _window(view_shape)),
         )
         # launch kernel
         launcher(inputs=(contiguous(input).reshape(view_shape), *window, True), outputs=(output_view,))
@@ -126,8 +127,8 @@ class GlobalMaxPool(Module):
         indices_launcher, gather_launcher, window = self._launch_cache.get(
             shape,
             lambda: (
-                KernelLauncher(max_pool_indices_kernel, dim=indices.shape, device=self.device),
-                KernelLauncher(gather_kernel, dim=indices.shape, device=self.device),
+                KernelLauncher(_max_pool_indices_kernel, dim=indices.shape, device=self.device),
+                KernelLauncher(_gather_kernel, dim=indices.shape, device=self.device),
                 (*_window(view_shape), wp.vec2i(1, 1)),
             ),
         )

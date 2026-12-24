@@ -20,6 +20,7 @@ import math
 import warp as wp
 
 from warp_nn.utils.config import KernelConfig
+from warp_nn.utils.dtypes import FLOAT_DTYPES
 
 
 @wp.kernel(grid_stride=False)
@@ -142,7 +143,7 @@ def resolve_dim(
 def overload_kernels(
     *,
     kernels: list[Callable],
-    dtypes: tuple[type, ...] | list[type] = (wp.float16, wp.float32, wp.float64),
+    dtypes: tuple[type, ...] | list[type] = FLOAT_DTYPES,
     num_arrays: int = 2,
 ) -> dict[tuple[int, type], wp.Kernel]:
     # kernels: one per dimensionality (1D, 2D, ...), whose arguments are `num_arrays` arrays of the same type

@@ -17,7 +17,7 @@ from typing import Any
 
 import warp as wp
 
-from warp_nn.modules.activations._softmax import SoftmaxBase, overload_kernels
+from warp_nn.modules._bases.softmax import SoftmaxBase, overload_kernels
 
 
 @wp.kernel(grid_stride=False)

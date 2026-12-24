@@ -22,6 +22,7 @@ import warp as wp
 
 from warp_nn.modules.module import Module
 from warp_nn.utils import KernelLauncher, contiguous
+from warp_nn.utils.dtypes import FLOAT_DTYPES
 
 
 # The seed lives on the device and is incremented by a kernel (rather than passed as a launch argument),
@@ -50,12 +51,11 @@ def _apply_mask_kernel(input: wp.array1d[Any], mask: wp.array1d[Any], output: wp
     output[i] = input[i] * mask[i]
 
 
-_DTYPES = (wp.float16, wp.float32, wp.float64)
 _MASK_KERNELS = {
     dtype: wp.overload(_mask_kernel, [wp.array1d(dtype=wp.uint32), float, float, wp.array1d(dtype=dtype)])
-    for dtype in _DTYPES
+    for dtype in FLOAT_DTYPES
 }
-_APPLY_MASK_KERNELS = {dtype: wp.overload(_apply_mask_kernel, [wp.array1d(dtype=dtype)] * 3) for dtype in _DTYPES}
+_APPLY_MASK_KERNELS = {dtype: wp.overload(_apply_mask_kernel, [wp.array1d(dtype=dtype)] * 3) for dtype in FLOAT_DTYPES}
 
 
 class Dropout(Module):
@@ -123,8 +123,8 @@ class Dropout(Module):
         if not self.training or self._p == 0.0:
             return input
         dtype = input.dtype
-        if dtype not in _DTYPES:
-            supported = ", ".join(t.__name__ for t in _DTYPES)
+        if dtype not in FLOAT_DTYPES:
+            supported = ", ".join(t.__name__ for t in FLOAT_DTYPES)
             raise TypeError(f"Unsupported data type {dtype.__name__} (supported: {supported})")
         shape = tuple(input.shape)
         key = (shape, dtype)
