@@ -15,6 +15,8 @@
 
 from typing import Literal
 
+import pytest
+
 import math
 import os
 import torch
@@ -32,6 +34,12 @@ def is_device_available(device: str) -> bool:
         logger.warning(f"Device '{device}' is not available: {e}")
         return False
     return True
+
+
+def skip_if_device_unavailable(device: str) -> None:
+    """Skip the current test if the given device is not available."""
+    if not is_device_available(device):
+        pytest.skip(f"Device '{device}' is not available")
 
 
 def is_running_on_github_actions() -> bool:

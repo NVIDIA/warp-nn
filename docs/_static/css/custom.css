@@ -18,3 +18,15 @@ div.math mjx-container  {
 .navbar-brand {
     margin-right: 0.5rem;
 }
+
+.landing-tagline {
+    font-size: 1.35rem;
+    font-weight: 600;
+    color: var(--pst-color-primary);
+    margin-bottom: 1rem;
+}
+
+.landing-buttons p {
+    display: inline-block;
+    margin-bottom: 0.5rem;
+}

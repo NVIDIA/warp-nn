@@ -104,7 +104,7 @@ rst_prolog = """
 
             <hr>
 
-.. |nvidia_warp| replace:: `NVIDIA Warp <https://nvidia.github.io/warp/>`__
+.. |nvidia-warp| replace:: `NVIDIA Warp <https://nvidia.github.io/warp/>`__
 .. |warp| replace:: `Warp <https://nvidia.github.io/warp/>`__
 .. |warp-nn| replace:: Warp-NN
 

@@ -25,7 +25,7 @@ from types import ModuleType
 import numpy as np
 import warp as wp
 
-from tests.utilities import is_device_available
+from tests.utilities import skip_if_device_unavailable
 from warp_nn.runtime import onnx_runtime
 
 
@@ -49,11 +49,6 @@ def _doctests(*modules: ModuleType) -> list:
             _owner(module, test) for test in doctest.DocTestFinder().find(module) if test.examples
         )
     ]
-
-
-def _skip_if_unavailable(device: str) -> None:
-    if not is_device_available(device):
-        pytest.skip(f"Device '{device}' is not available")
 
 
 def _run_doctests(
@@ -129,7 +124,7 @@ def _generate_onnx_file(path) -> None:
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 @pytest.mark.parametrize("module, owner", _doctests(onnx_runtime))
 def test_runtime(tmp_path, monkeypatch, device, module, owner):
-    _skip_if_unavailable(device)
+    skip_if_device_unavailable(device)
     _generate_onnx_file(tmp_path / "policy.onnx")
     monkeypatch.chdir(tmp_path)
     _run_doctests(module, owner, device, monkeypatch)
