@@ -14,8 +14,9 @@
 # limitations under the License.
 
 """Custom models benchmarked by :py:mod:`perf.models`: their architectures (Warp-NN and PyTorch
-counterparts) and their specifications (``SPECS``)."""
+counterparts) and their specifications (``SPECS``, and ``ONNX_SPECS`` run through the ONNX runtime)."""
 
+from .isaac_lab import ONNX_SPECS, OnnxInput, OnnxModelSpec
 from .mlp import MlpModel, TorchMlpModel, mlp_model_class
 from .recurrent import (
     GruCellModel,
@@ -39,4 +40,7 @@ __all__ = [
     "TorchGruCellModel",
     "gru_cell_model_class",
     "SPECS",
+    "ONNX_SPECS",
+    "OnnxInput",
+    "OnnxModelSpec",
 ]

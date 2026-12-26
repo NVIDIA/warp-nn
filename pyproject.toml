@@ -60,6 +60,7 @@ tests = [
 ]
 # benchmarking and profiling (`perf` package of the repository)
 benchmark = [
+  "onnx>=1.16.0",  # ONNX models (e.g. Isaac Lab's actuator networks) of the models benchmark
   "torch",
 ]
 profile-nsys = [

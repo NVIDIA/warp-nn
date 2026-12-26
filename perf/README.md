@@ -23,12 +23,13 @@ python -m perf.optimizers profile --help
 | File | Contents |
 |:---|:---|
 | `modules.py` | Entry point of the modules benchmark, and how a module (or model) is benchmarked: `ModuleSpec`, `InputSpec`, forward and backward passes, batch sizes (`BatchSizePlatform`, `--batch-sizes`) |
-| `models.py` | Entry point of the models benchmark (models are specified as modules, forward pass only) |
+| `models.py` | Entry point of the models benchmark (models are specified as modules, or as ONNX graphs run by the ONNX runtime; forward pass only) |
 | `optimizers.py` | Entry point of the optimizers benchmark, and how an optimizer is benchmarked: `OptimizerSpec`, `Layout`, optimization steps (Warp-NN and PyTorch) |
 | `implementations/platform.py` | Implementations compared by the Warp-NN benchmarks (current and baseline Warp-NN, PyTorch) and their platform: device operations, CUDA graph capture, command line options, environment description (re-exported by `implementations/`) |
 | `implementations/baseline.py` | Export and import of the baseline Warp-NN implementation from a git reference |
 | `specifications/modules/` | Benchmarked modules (`SPECS`) |
 | `specifications/models/` | Benchmarked models: their architectures (Warp-NN and PyTorch) and specifications (`SPECS`) |
+| `specifications/models/isaac_lab.py` | Isaac Lab's ONNX actuator networks (`ONNX_SPECS`), benchmarked through `warp_nn.runtime.OnnxRuntime` (`OnnxModelSpec`) |
 | `specifications/optimizers/` | Benchmarked optimizers: configurations, parameter layouts and specifications (`SPECS`) |
 | `_impl/` | Generic engine (private), independent of what is benchmarked and of the frameworks: |
 | `_impl/_specs.py` | Contract between the engine and the entry points: `Benchmark`, `Spec`, `Runner`, `Implementation`, `Context`, `Session` and `Platform` |

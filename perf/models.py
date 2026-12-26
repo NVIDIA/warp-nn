@@ -27,6 +27,7 @@ Usage from the repository root::
     python -m perf.models benchmark --format markdown html json csv --output-dir benchmark-results
     python perf/models.py benchmark --cuda-graph --select "*LSTM*"
     python -m perf.models profile --profiler tracy --select "H1*"  # profile instead of benchmarking
+    python -m perf.models benchmark --select "Isaac Lab*" --batch-sizes 12 49152  # Isaac Lab's ONNX actuators
 
 The benchmarked models (architectures and specifications) are defined in the :py:mod:`perf.specifications.models`
 package.
@@ -56,11 +57,11 @@ def benchmark() -> Benchmark[WarpTorchSession]:
 
     :return: The benchmark.
     """
-    from .specifications.models import SPECS  # (the specifications use the definitions of perf.modules)
+    from .specifications.models import ONNX_SPECS, SPECS  # (the specifications use the definitions of perf.modules)
 
     return Benchmark(
         name="models",
-        specs=SPECS,
+        specs=(*SPECS, *ONNX_SPECS),
         platform=BatchSizePlatform(),
         description="the inference of custom models in Warp-NN, matching PyTorch models and a baseline Warp-NN "
         "implementation.",

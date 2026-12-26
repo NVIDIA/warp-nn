@@ -187,6 +187,81 @@ test-docs:
   only:
     - merge_requests
 
+# Isaac Lab integration: run the Isaac Lab tests of its neural actuators (isaaclab.actuators.ActuatorNetLSTM/MLP and
+# Newton's native neural actuators, which run ONNX networks with warp_nn.runtime.OnnxRuntime inside CUDA graphs)
+# against this warp-nn. Isaac Lab is installed from its lock file at the tip of its main branch (ISAACLAB_REF, which
+# pipelines may set to another branch or a commit). Isaac Lab requires Python 3.12.
+test-isaac-lab:
+  extends: .ipp_lnx_x86_64_gpu
+  stage: test
+  needs: []
+  interruptible: true
+  timeout: 45m
+  retry:
+    max: 1
+    when:
+      - stuck_or_timeout_failure
+      - runner_system_failure
+  image: python:3.12
+  variables:
+    # Isaac Lab branch (or commit) whose tests are run
+    ISAACLAB_REF: main
+    ISAACLAB_DIR: ${CI_PROJECT_DIR}/.isaaclab
+    ISAACLAB_TESTS: "source/isaaclab/test/actuators/test_actuator_net.py
+      source/isaaclab_newton/test/assets/test_newton_actuators_newton.py"
+    UV_PROJECT_ENVIRONMENT: ${CI_PROJECT_DIR}/.isaaclab/.venv
+    UV_LINK_MODE: copy  # the cache and the environment may be on different file systems
+    IPP_RUNNER_EXECUTION_DURATION: "3600"  # timeout (45m) + 15m
+    IPP_RUNNER_CPU_REQUEST: "8"
+    IPP_RUNNER_CPU_LIMIT: "8"
+    IPP_RUNNER_MEMORY_REQUEST: "32Gi"
+    IPP_RUNNER_MEMORY_LIMIT: "32Gi"
+    OMP_NUM_THREADS: "8"
+  before_script:
+    - nvidia-smi
+    - pip install --quiet --upgrade pip uv
+    - git init --quiet "${ISAACLAB_DIR}"
+    - git -C "${ISAACLAB_DIR}" fetch --quiet --depth=1 https://github.com/isaac-sim/IsaacLab.git "${ISAACLAB_REF}"
+    - git -C "${ISAACLAB_DIR}" checkout --quiet FETCH_HEAD
+    - echo "Isaac Lab $(git -C "${ISAACLAB_DIR}" rev-parse HEAD)"
+    - cd "${ISAACLAB_DIR}"
+    - uv sync --frozen --python 3.12 --extra test
+    # replace the locked warp-nn release with this one (later `uv run`/`uv sync` calls would restore the release:
+    # call the environment's Python directly)
+    - uv pip install --python "${UV_PROJECT_ENVIRONMENT}/bin/python" --no-deps --reinstall "${CI_PROJECT_DIR}"
+    # fail if the environment still has the release (both report the same version): check the install's source
+    - |
+      "${UV_PROJECT_ENVIRONMENT}/bin/python" - <<'EOF'
+      import importlib.metadata, json, os, pathlib, warp
+      distribution = importlib.metadata.distribution("warp-nn")
+      url = json.loads(distribution.read_text("direct_url.json") or "{}").get("url", "")
+      expected = pathlib.Path(os.environ["CI_PROJECT_DIR"]).resolve().as_uri()
+      print(f"warp-nn {distribution.version} from {url or 'a package index'}, warp {warp.__version__}")
+      if url.rstrip("/") != expected:
+          raise SystemExit(f"warp-nn is not installed from {expected}")
+      EOF
+  script:
+    # one process per test file, as Isaac Lab's CI runs them (a file may launch a simulation at collection)
+    - |
+      status=0
+      for test in ${ISAACLAB_TESTS}; do
+        "${UV_PROJECT_ENVIRONMENT}/bin/python" -m pytest "${test}" -p no:cacheprovider \
+          --junitxml="${CI_PROJECT_DIR}/isaac-lab-reports/$(basename "${test}" .py).xml" || status=1
+      done
+      exit "${status}"
+  artifacts:
+    when: always
+    reports:
+      junit: isaac-lab-reports/*.xml
+    expire_in: 1 week
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "schedule" || $CI_PIPELINE_SOURCE == "web"
+    - if: $CI_MERGE_REQUEST_IID || $CI_COMMIT_BRANCH == "develop" || $CI_COMMIT_BRANCH == "main" || $CI_COMMIT_TAG
+      changes:
+        - warp_nn/**/*
+        - pyproject.toml
+        - .gitlab-ci.yml
+
 # ========================================================================================
 # Coverage stage
 # ========================================================================================

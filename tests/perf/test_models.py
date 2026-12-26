@@ -34,6 +34,7 @@ from perf._impl._specs import Implementation
 from perf.implementations import BASELINE, CURRENT, TORCH
 from perf.modules import BATCH_SIZES, BatchSizePlatform
 from perf.specifications.models import (
+    ONNX_SPECS,
     SPECS,
     GruCellModel,
     LstmModel,
@@ -69,7 +70,7 @@ def test_specs_are_unique_inference_only_models():
 def test_benchmark():
     benchmark = models.benchmark()
     assert (benchmark.name, benchmark.passes, benchmark.item) == ("models", ("forward",), "model")
-    assert list(benchmark.specs) == list(SPECS) and benchmark.fail_on_errors and benchmark.list_names
+    assert list(benchmark.specs) == [*SPECS, *ONNX_SPECS] and benchmark.fail_on_errors and benchmark.list_names
     # each model is run for each batch size
     assert isinstance(benchmark.platform, BatchSizePlatform)
 
