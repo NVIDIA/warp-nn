@@ -67,7 +67,11 @@ class MLP(nn.Module):
 
 
 @wp.kernel
-def mse_loss(pred: wp.array2d[float], target: wp.array2d[float], loss: wp.array1d[float]):
+def mse_loss(
+    pred: wp.array2d[wp.float32],
+    target: wp.array2d[wp.float32],
+    loss: wp.array1d[wp.float32],
+):
     i, j = wp.tid()
     diff = pred[i, j] - target[i, j]
     wp.atomic_add(loss, 0, diff * diff)
@@ -76,9 +80,9 @@ def mse_loss(pred: wp.array2d[float], target: wp.array2d[float], loss: wp.array1
 model = MLP().to("cuda")
 optimizer = optimizers.Adam(model.parameters(), lr=1e-3, disable_graph=True)
 
-x = wp.ones((256, 128), dtype=float, device="cuda")
-y = wp.zeros((256, 10), dtype=float, device="cuda")
-loss = wp.zeros(1, dtype=float, device="cuda", requires_grad=True)
+x = wp.ones((256, 128), dtype=wp.float32, device="cuda")
+y = wp.zeros((256, 10), dtype=wp.float32, device="cuda")
+loss = wp.zeros(1, dtype=wp.float32, device="cuda", requires_grad=True)
 
 
 def train_step():
@@ -104,7 +108,7 @@ Run an exported ONNX policy on Warp kernels (requires the `onnx` extra):
 ```python
 from warp_nn.runtime import OnnxRuntime
 
-observations = wp.zeros((4, 6), dtype=float, device="cuda")  # batch of 4 observations
+observations = wp.zeros((4, 6), dtype=wp.float32, device="cuda")  # batch of 4 observations
 
 policy = OnnxRuntime("policy.onnx", device="cuda")
 actions = policy({"obs": observations})["actions"]

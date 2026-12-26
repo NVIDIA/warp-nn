@@ -45,8 +45,8 @@ class HardSigmoid(UnaryModule):
 
         .. note::
 
-            The default values match PyTorch's ``Hardsigmoid``
-            (the default ``alpha`` value of the ONNX ``HardSigmoid`` operator is 0.2).
+            The default ``alpha`` value (1/6) differs from the default value of the ONNX ``HardSigmoid``
+            operator (0.2).
 
         :param alpha: The slope of the linear region.
         :param beta: The offset of the linear region.

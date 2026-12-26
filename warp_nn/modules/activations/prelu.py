@@ -43,8 +43,7 @@ class PReLU(BinaryModule):
                 \text{slope} \, x, & \text{ if } x < 0
             \end{cases}
 
-        Unlike PyTorch's ``PReLU`` layer (with a learnable slope parameter), the slope is an input array
-        with the same shape as the input array.
+        The slope is not a learnable parameter: it is an input array with the same shape as the input array.
 
         :param requires_grad: Whether the cached output arrays of the module require gradients.
         """

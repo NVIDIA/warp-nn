@@ -54,9 +54,9 @@ model.to("cuda")
 # [basics-loss-function-start]
 @wp.kernel
 def mse_loss(
-    prediction: wp.array2d[float],
-    target: wp.array2d[float],
-    loss: wp.array1d[float],
+    prediction: wp.array2d[wp.float32],
+    target: wp.array2d[wp.float32],
+    loss: wp.array1d[wp.float32],
 ):
     i, j = wp.tid()
     diff = prediction[i, j] - target[i, j]
@@ -72,13 +72,13 @@ optimizer = optimizers.Adam(model.parameters(), lr=1e-3, device="cuda")
 # [basics-optimizer-end]
 
 # [basics-learning-loop-start]
-for epoch in range(epochs):
-    for input, target in dataset:
+for _ in range(epochs):
+    for data, target in dataset:
         # [basics-learning-loop-end]
         # [basics-record-start]
         loss.zero_()  # reset loss array before each loss computation
         with wp.Tape() as tape:
-            prediction = model(input)  # model's forward pass
+            prediction = model(data)  # model's forward pass
             wp.launch(  # loss computation
                 mse_loss,
                 dim=prediction.shape,

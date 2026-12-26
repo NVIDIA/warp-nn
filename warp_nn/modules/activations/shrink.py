@@ -52,8 +52,8 @@ class Shrink(UnaryModule):
 
             \lambda = \text{lambd}
 
-        PyTorch's ``Hardshrink(lambd)`` and ``Softshrink(lambd)`` are equivalent to
-        ``Shrink(lambd=lambd, bias=0)`` and ``Shrink(lambd=lambd, bias=lambd)``, respectively.
+        The hard and soft shrinkage functions are ``Shrink(lambd=lambd, bias=0)`` and
+        ``Shrink(lambd=lambd, bias=lambd)``, respectively.
 
         :param lambd: The lambda value (threshold) for the Shrink function.
         :param bias: The bias value subtracted from (added to) the values above (below) the threshold.

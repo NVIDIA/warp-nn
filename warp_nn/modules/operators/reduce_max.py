@@ -52,7 +52,7 @@ class ReduceMax(ReduceModule):
             \text{ReduceMax}(x) = \max_{i} x_i
 
         where :math:`i` runs over the reduced dimensions. NaN values propagate: the result is NaN if any reduced element
-        is NaN (as in PyTorch). The reduced dimensions are read in place (by tiles) if they are adjacent (and the input
+        is NaN. The reduced dimensions are read in place (by tiles) if they are adjacent (and the input
         array is contiguous), otherwise they are moved last into a contiguous copy of the input array. The operation is
         not differentiable, so the output arrays never require gradients.
 

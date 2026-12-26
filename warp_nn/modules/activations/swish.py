@@ -43,8 +43,7 @@ class Swish(UnaryModule):
 
             \text{Swish}(x) = x \, \sigma(\alpha \, x) = \frac{x}{1 + e^{-\alpha \, x}}
 
-        With the default ``alpha`` value, it is the Sigmoid Linear Unit (SiLU) activation function
-        (PyTorch's ``SiLU``).
+        With the default ``alpha`` value, it is the Sigmoid Linear Unit (SiLU) activation function.
 
         :param alpha: The coefficient that multiplies the input of the sigmoid function.
         :param requires_grad: Whether the cached output arrays of the module require gradients.

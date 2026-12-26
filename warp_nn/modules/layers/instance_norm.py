@@ -40,8 +40,7 @@ class InstanceNorm(GroupNorm):
 
         .. note::
 
-            Unlike PyTorch's ``InstanceNorm*d``, running statistics are not supported:
-            the statistics are always computed from the input data.
+            Running statistics are not supported: the statistics are always computed from the input data.
 
         |hr|
 

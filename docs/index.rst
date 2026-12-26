@@ -42,7 +42,7 @@ Why |warp-nn|
         Models are Warp arrays (``wp.array``) and kernels (``wp.kernel``), differentiable with ``wp.Tape`` alongside your own code.
 
     .. grid-item-card:: :octicon:`zap` |_2| CUDA graph-capturable
-        :link: api/optimizers
+        :link: guide/cuda-graphs
         :link-type: doc
 
         Capture a full training step (forward, backward and optimizer) into a single CUDA graph.
