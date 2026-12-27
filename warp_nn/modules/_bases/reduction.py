@@ -94,7 +94,7 @@ def define_reduce_kernel(
     elements): the regions beyond the outer and inner extents are padded (with zeros, which are reduced but not
     stored), the reduced elements are not.
 
-    :param config: The kernel configuration (the reduced regions, and the block dimension).
+    :param config: The kernel configuration (the reduced regions, the block dimension and the ``wp.kernel`` arguments).
     :param combine: The Warp function combining two values, ``(a, b) -> c``, with concrete argument types: the type in
         which the values are accumulated (the elements are converted to it).
     :param finish: The Warp function finishing the reduction from its value and the number of reduced elements (the
@@ -113,7 +113,7 @@ def define_reduce_kernel(
 
     finish = finish or _keep
 
-    @wp.kernel(grid_stride=False, enable_backward=False, module="unique")
+    @wp.kernel(module="unique", **{**config.kernel_kwargs, "enable_backward": False})
     def kernel(input: wp.array3d[input_dtype], count: int, output: wp.array2d[output_dtype]):
         i, j = wp.tid()
         outer = i * wp.static(tile_outer)
@@ -157,7 +157,7 @@ def create_reduce_kernels(
 ) -> ReduceKernels:
     """Create the tiled kernels of a reduction (see :py:func:`define_reduce_kernel`), for all the supported data types.
 
-    :param config: The kernel configuration (the reduced regions, and the block dimension).
+    :param config: The kernel configuration (the reduced regions, the block dimension and the ``wp.kernel`` arguments).
     :param combine: A callable returning the Warp function combining two values, for a data type.
     :param finish: A callable returning the Warp function finishing the reduction, for a data type (None if the
         reduction is its value).

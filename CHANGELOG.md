@@ -17,6 +17,8 @@
 - Add `KernelLauncher` (`warp_nn.utils`), to replay a kernel launch (`warp.Launch`) with a fraction of the host
   overhead of `wp.launch`/`wp.launch_tiled`, binding only the arguments that changed
 - Add the groups of data types (`warp_nn.utils.dtypes`): `BOOL_DTYPES`, `FLOAT_DTYPES`, `INT_DTYPES` and `ALL_DTYPES`
+- Add the `kernel_kwargs` kernel configuration (`KernelConfig.kernel_kwargs` and `kernel_config(kernel_kwargs=...)`) to
+  define the `wp.kernel` arguments of the kernels created by the modules and optimizers
 
 ### Changed
 - Update the minimum required Warp version to 1.19.0

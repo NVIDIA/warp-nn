@@ -34,7 +34,7 @@ def _clip_by_norm_factor(sum_squares: wp.array1d[wp.float32], max_norm: wp.float
 
 
 def _create_clip_by_total_norm_kernels(config: KernelConfig, *, max_norm: float | None):
-    @wp.kernel(grid_stride=False, enable_backward=False, module="unique")
+    @wp.kernel(module="unique", **{**config.kernel_kwargs, "enable_backward": False})
     def sum_squares(gradients: wp.array1d[Any], sum_squares: wp.array1d[Any]):
         i = wp.tid()
         shape = (wp.static(config.tile_1d[0]),)
@@ -42,7 +42,7 @@ def _create_clip_by_total_norm_kernels(config: KernelConfig, *, max_norm: float 
         tiled_gradients = wp.tile_load(gradients, shape=shape, offset=offset)
         wp.tile_atomic_add(sum_squares, wp.tile_dot(tiled_gradients, tiled_gradients))
 
-    @wp.kernel(grid_stride=False, enable_backward=False, module="unique")
+    @wp.kernel(module="unique", **{**config.kernel_kwargs, "enable_backward": False})
     def clip_by_total_norm(gradients: wp.array1d[Any], sum_squares: wp.array1d[wp.float32]):
         i = wp.tid()
         shape = (wp.static(config.tile_1d[0]),)

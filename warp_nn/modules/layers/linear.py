@@ -26,7 +26,7 @@ from warp_nn.utils import AdaptationPolicy, KernelConfig, KernelLauncher, resolv
 
 def _create_kernels(config: KernelConfig, *, include_bias: bool, residual_dim: int):
 
-    @wp.kernel(grid_stride=False, module="unique")
+    @wp.kernel(module="unique", **config.kernel_kwargs)
     def kernel(
         input: wp.array2d[float],  # (batch_size, in_features)
         weight: wp.array2d[float],  # (out_features, in_features)

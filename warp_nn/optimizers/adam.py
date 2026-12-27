@@ -40,7 +40,7 @@ def _create_kernels(
     def ratio(m1: wp.float32, scaled_sqrt_m2: wp.float32) -> wp.float32:
         return m1 / (scaled_sqrt_m2 + wp.static(eps))
 
-    @wp.kernel(grid_stride=False, enable_backward=False, module="unique")
+    @wp.kernel(module="unique", **{**config.kernel_kwargs, "enable_backward": False})
     def prepare(
         lr: wp.array1d[wp.float32],
         sum_squares: wp.array1d[wp.float32],
@@ -63,7 +63,7 @@ def _create_kernels(
         if wp.static(decoupled):
             scalars[3] = 1.0 - lr[0] * wp.static(weight_decay)  # decoupled weight decay factor
 
-    @wp.kernel(grid_stride=False, enable_backward=False, module="unique")
+    @wp.kernel(module="unique", **{**config.kernel_kwargs, "enable_backward": False})
     def optimizer_step(
         parameters: wp.array1d[Any],
         gradients: wp.array1d[Any],

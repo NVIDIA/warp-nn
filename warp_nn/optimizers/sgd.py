@@ -33,7 +33,7 @@ def _create_kernels(
 ):
     clip = max_norm is not None
 
-    @wp.kernel(grid_stride=False, enable_backward=False, module="unique")
+    @wp.kernel(module="unique", **{**config.kernel_kwargs, "enable_backward": False})
     def prepare(
         timestep: wp.array1d[wp.float32],
         lr: wp.array1d[wp.float32],
@@ -49,7 +49,7 @@ def _create_kernels(
             # whether the velocity is updated (1) or set to the gradient (0, at the first step)
             scalars[2] = wp.where(timestep[0] > 1.0, 1.0, 0.0)
 
-    @wp.kernel(grid_stride=False, enable_backward=False, module="unique")
+    @wp.kernel(module="unique", **{**config.kernel_kwargs, "enable_backward": False})
     def optimizer_step(
         parameters: wp.array1d[Any],
         gradients: wp.array1d[Any],

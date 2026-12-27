@@ -107,6 +107,35 @@ The configuration is read when a module is created, so create the module inside 
     with kernel_config(block_dim=128, tile_1d=(256,), tile_2d=(8, 16)):
         sigmoid = nn.Sigmoid()
 
+Kernel arguments
+^^^^^^^^^^^^^^^^
+
+The arguments of the :func:`warp.kernel` decorator can be configured with ``kernel_kwargs`` (see :func:`warp.kernel` for
+details of the supported arguments). They apply to the kernels that are created for a configuration. The kernels that
+are shared by all the configurations ignore them.
+
+.. code-block:: python
+
+    from warp_nn import nn
+    from warp_nn.utils import kernel_config
+
+    # compile the tile matrix multiplications with Warp's built-in GEMM instead of libmathdx (cuBLASDx),
+    # whose link-time compilation takes longer
+    with kernel_config(kernel_kwargs={"module_options": {"enable_mathdx_gemm": False}}):
+        linear = nn.Linear(256, 256)
+
+The arguments that are not configured use Warp's defaults, except for ``grid_stride``, which is ``False``: the kernels
+are launched with one thread per launch index, so they do not need the grid-stride loop. In nested contexts, the given
+arguments replace the enclosing context's ones as a whole, rather than being merged with them. The arguments that a
+kernel requires prevail over the configured ones (e.g. ``enable_backward=False`` for the kernels that are not
+differentiable). The ``module`` argument is not supported, since the kernels are created in unique modules, and neither
+is ``entry_point_abi``.
+
+.. warning::
+
+    Configuring ``enable_backward=False`` disables the gradients of the affected kernels: they are zero (Warp only
+    prints a warning), so the parameters are not trained. Use it for inference only.
+
 .. _adaptive-tiles:
 
 Adaptive tiles

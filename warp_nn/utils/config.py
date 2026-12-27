@@ -15,13 +15,15 @@
 
 from __future__ import annotations
 
-from typing import ClassVar, Generator
+from typing import Any, ClassVar, Generator
 
 import warnings
 
 import contextlib
+import copy
 import dataclasses
 import functools
+import inspect
 import math
 import operator
 import threading
@@ -38,9 +40,44 @@ _TILE_2D = (16, 64)  # 1024 elements
 _TILE_3D = (4, 8, 32)  # 1024 elements
 _TILE_4D = (2, 4, 8, 16)  # 1024 elements
 _ADAPTIVE = True  # adapt the tiles (and block dimension) to the launched arrays
+_KERNEL_KWARGS = {}  # use Warp's defaults (except for `grid_stride`: False)
 # [end-default-config]
 
 _WARP_SIZE = 32
+
+
+# arguments of `wp.kernel` that can be configured: neither the module (the kernels of each configuration are created in
+# unique modules) nor the entry-point ABI (the kernels are launched with Warp)
+_SUPPORTED_KERNEL_KWARGS = frozenset(inspect.signature(wp.kernel).parameters) - {"f", "module", "entry_point_abi"}
+
+
+def _parse_kernel_kwargs(kernel_kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Validate the arguments of `wp.kernel`, and copy them (with the default values that differ from Warp's)."""
+    if unsupported := set(kernel_kwargs) - _SUPPORTED_KERNEL_KWARGS:
+        raise ValueError(
+            f"Unsupported arguments in 'kernel_kwargs': {sorted(unsupported)} "
+            f"(supported: {sorted(_SUPPORTED_KERNEL_KWARGS)})"
+        )
+    return {"grid_stride": False, **copy.deepcopy(kernel_kwargs)}
+
+
+def _hash_instance(value: Any) -> int:
+    """Hash a value, including the (nested) structures that Python does not hash: dictionaries, lists and sets.
+
+    The order of the items of the dictionaries and sets does not change the hash. Any other (nested) unhashable value
+    has a constant hash, so that it is only told apart by equality (it must not be equal to a hashable value, as a
+    ``bytearray`` is to ``bytes``: their hashes differ).
+    """
+    if isinstance(value, dict):
+        return hash(frozenset((k, _hash_instance(v)) for k, v in value.items()))
+    if isinstance(value, (list, tuple)):
+        return hash(tuple(_hash_instance(v) for v in value))
+    if isinstance(value, (set, frozenset)):
+        return hash(frozenset(value))
+    try:
+        return hash(value)
+    except TypeError:
+        return 0
 
 
 def _adapt_tile(
@@ -312,11 +349,29 @@ class KernelConfig:
     as they are.
     """
 
+    kernel_kwargs: dict[str, Any] = dataclasses.field(default_factory=dict)
+    """Arguments of the :func:`warp.kernel` decorator with which the configurable kernels are created.
+
+    The unspecified arguments use Warp's defaults, except for ``grid_stride``, which is false (the kernels are launched
+    with one thread per launch index, so that they do not need the grid-stride loop). The arguments that a kernel
+    requires prevail over the configured ones (e.g. ``enable_backward=False`` for the kernels that are not
+    differentiable). The dictionary is copied, and the copy must not be modified.
+
+    The ``module`` argument (the kernels of each configuration are created in unique modules) and the
+    ``entry_point_abi`` argument are not supported: :class:`ValueError` is raised for them and for unknown arguments.
+    """
+
     def __post_init__(self) -> None:
         # a non-positive block dimension is the default one (as in Warp's launches). It is resolved here rather than
         # left to Warp, since the adaptation sizes the block from it (see _adapt_tile)
         if self.block_dim <= 0:
             object.__setattr__(self, "block_dim", _BLOCK_DIM)
+        # configurations key the kernels of the modules: do not share the arguments with the caller
+        object.__setattr__(self, "kernel_kwargs", _parse_kernel_kwargs(self.kernel_kwargs))
+
+    def __getstate__(self) -> dict[str, Any]:
+        # do not pickle the cached properties: the hashes of strings change between processes
+        return {field.name: getattr(self, field.name) for field in dataclasses.fields(self)}
 
     def __hash__(self) -> int:
         return self._hash
@@ -325,7 +380,17 @@ class KernelConfig:
     def _hash(self) -> int:
         # computed once (cached_property bypasses the frozen __setattr__): configurations key the kernels of the
         # modules, which are looked up at every launch
-        return hash((self.block_dim, self.tile_1d, self.tile_2d, self.tile_3d, self.tile_4d, self.adaptive))
+        return hash(
+            (
+                self.block_dim,
+                self.tile_1d,
+                self.tile_2d,
+                self.tile_3d,
+                self.tile_4d,
+                self.adaptive,
+                _hash_instance(self.kernel_kwargs),
+            )
+        )
 
     @functools.cached_property
     def _adapted(self) -> dict[tuple, KernelConfig]:
@@ -402,6 +467,7 @@ def kernel_config(
     tile_3d: tuple[int, int, int] | None = None,
     tile_4d: tuple[int, int, int, int] | None = None,
     adaptive: bool | None = None,
+    kernel_kwargs: dict[str, Any] | None = None,
 ) -> Generator[None, None, None]:
     """Context manager that sets a thread-local configuration values.
 
@@ -414,8 +480,10 @@ def kernel_config(
     previous_tile_3d = getattr(_context, "tile_3d", None)
     previous_tile_4d = getattr(_context, "tile_4d", None)
     previous_adaptive = getattr(_context, "adaptive", None)
+    previous_kernel_kwargs = getattr(_context, "kernel_kwargs", None)
     # set new context values (keeping the previous ones for the unspecified values)
     # - tiles are stored as tuples (e.g. if given as lists), so that the configurations are hashable
+    # - kernel arguments are validated and copied, so that errors are raised here and later changes are ignored
     try:
         _context.block_dim = previous_block_dim if block_dim is None else block_dim
         _context.tile_1d = previous_tile_1d if tile_1d is None else tuple(tile_1d)
@@ -423,6 +491,9 @@ def kernel_config(
         _context.tile_3d = previous_tile_3d if tile_3d is None else tuple(tile_3d)
         _context.tile_4d = previous_tile_4d if tile_4d is None else tuple(tile_4d)
         _context.adaptive = previous_adaptive if adaptive is None else adaptive
+        _context.kernel_kwargs = (
+            previous_kernel_kwargs if kernel_kwargs is None else _parse_kernel_kwargs(kernel_kwargs)
+        )
         yield
     # remove context value or restore previous one if it exists
     finally:
@@ -432,6 +503,7 @@ def kernel_config(
         _context.tile_3d = previous_tile_3d
         _context.tile_4d = previous_tile_4d
         _context.adaptive = previous_adaptive
+        _context.kernel_kwargs = previous_kernel_kwargs
 
 
 def get_kernel_config() -> KernelConfig:
@@ -444,4 +516,5 @@ def get_kernel_config() -> KernelConfig:
         tile_3d=_TILE_3D if (value := getattr(_context, "tile_3d", None)) is None else value,
         tile_4d=_TILE_4D if (value := getattr(_context, "tile_4d", None)) is None else value,
         adaptive=_ADAPTIVE if (value := getattr(_context, "adaptive", None)) is None else value,
+        kernel_kwargs=_KERNEL_KWARGS if (value := getattr(_context, "kernel_kwargs", None)) is None else value,
     )

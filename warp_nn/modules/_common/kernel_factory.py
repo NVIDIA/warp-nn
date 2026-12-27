@@ -27,11 +27,13 @@ from warp_nn.utils import KernelConfig
 # dimensionality. wp.static(function) makes Warp hash the function (and the functions it calls, as well as the values
 # captured by closure functions via wp.static) to specialize the kernels, whose source code is otherwise identical.
 # Integer operations are not differentiable, and CUDA lacks the 8/16-bit atomics their adjoints would require,
-# so their backward pass is disabled. Otherwise, it follows the global setting (wp.config.enable_backward).
+# so their backward pass is disabled. Otherwise, it follows the kernel configuration (KernelConfig.kernel_kwargs) or, if
+# not configured, the global setting (wp.config.enable_backward).
 #
-# Like every warp-nn kernel, they are compiled without the grid-stride loop (grid_stride=False): kernels are launched
-# with one thread per launch index (no max_blocks), so the loop never iterates, and removing it lowers the per-thread
-# overhead and register pressure. Launching them with max_blocks > 0 on CUDA devices raises an error.
+# Like every warp-nn kernel, they are compiled without the grid-stride loop by default (grid_stride=False, unless
+# configured otherwise): kernels are launched with one thread per launch index (no max_blocks), so the loop never
+# iterates, and removing it lowers the per-thread overhead and register pressure. Launching the kernels without the loop
+# with max_blocks > 0 on CUDA devices raises an error.
 
 
 class OverloadedKernels(dict):
@@ -51,16 +53,21 @@ def define_tiled_kernels(
     """Define the generic (not overloaded) tiled kernels that apply an element-wise function to 1D, 2D and 3D arrays:
     ``output = function(*inputs)``.
 
-    :param config: The kernel configuration (tile sizes).
+    :param config: The kernel configuration (tile sizes and ``wp.kernel`` arguments).
     :param function: The Warp function, taking one scalar per input.
     :param num_inputs: The number of input arrays (1 to 3).
-    :param enable_backward: Whether the kernels are differentiable (``None`` follows the global setting).
+    :param enable_backward: Whether the kernels are differentiable (``None`` follows the kernel
+        configuration, or the global setting if it does not specify it).
 
     :return: The 1D, 2D and 3D kernels, with signature ``(*inputs, output)``.
     """
+    kernel_kwargs = config.kernel_kwargs
+    if enable_backward is not None:
+        kernel_kwargs = {**kernel_kwargs, "enable_backward": enable_backward}
+
     if num_inputs == 1:
 
-        @wp.kernel(grid_stride=False, enable_backward=enable_backward, module="unique")
+        @wp.kernel(module="unique", **kernel_kwargs)
         def kernel_1d(a: wp.array1d[Any], output: wp.array1d[Any]):
             i = wp.tid()
             shape = (wp.static(config.tile_1d[0]),)
@@ -68,7 +75,7 @@ def define_tiled_kernels(
             tile = wp.tile_map(wp.static(function), wp.tile_load(a, shape=shape, offset=offset))
             wp.tile_store(output, tile, offset=offset)
 
-        @wp.kernel(grid_stride=False, enable_backward=enable_backward, module="unique")
+        @wp.kernel(module="unique", **kernel_kwargs)
         def kernel_2d(a: wp.array2d[Any], output: wp.array2d[Any]):
             i, j = wp.tid()
             shape = (wp.static(config.tile_2d[0]), wp.static(config.tile_2d[1]))
@@ -76,7 +83,7 @@ def define_tiled_kernels(
             tile = wp.tile_map(wp.static(function), wp.tile_load(a, shape=shape, offset=offset))
             wp.tile_store(output, tile, offset=offset)
 
-        @wp.kernel(grid_stride=False, enable_backward=enable_backward, module="unique")
+        @wp.kernel(module="unique", **kernel_kwargs)
         def kernel_3d(a: wp.array3d[Any], output: wp.array3d[Any]):
             i, j, k = wp.tid()
             shape = (wp.static(config.tile_3d[0]), wp.static(config.tile_3d[1]), wp.static(config.tile_3d[2]))
@@ -90,7 +97,7 @@ def define_tiled_kernels(
 
     elif num_inputs == 2:
 
-        @wp.kernel(grid_stride=False, enable_backward=enable_backward, module="unique")
+        @wp.kernel(module="unique", **kernel_kwargs)
         def kernel_1d(a: wp.array1d[Any], b: wp.array1d[Any], output: wp.array1d[Any]):
             i = wp.tid()
             shape = (wp.static(config.tile_1d[0]),)
@@ -102,7 +109,7 @@ def define_tiled_kernels(
             )
             wp.tile_store(output, tile, offset=offset)
 
-        @wp.kernel(grid_stride=False, enable_backward=enable_backward, module="unique")
+        @wp.kernel(module="unique", **kernel_kwargs)
         def kernel_2d(a: wp.array2d[Any], b: wp.array2d[Any], output: wp.array2d[Any]):
             i, j = wp.tid()
             shape = (wp.static(config.tile_2d[0]), wp.static(config.tile_2d[1]))
@@ -114,7 +121,7 @@ def define_tiled_kernels(
             )
             wp.tile_store(output, tile, offset=offset)
 
-        @wp.kernel(grid_stride=False, enable_backward=enable_backward, module="unique")
+        @wp.kernel(module="unique", **kernel_kwargs)
         def kernel_3d(a: wp.array3d[Any], b: wp.array3d[Any], output: wp.array3d[Any]):
             i, j, k = wp.tid()
             shape = (wp.static(config.tile_3d[0]), wp.static(config.tile_3d[1]), wp.static(config.tile_3d[2]))
@@ -132,7 +139,7 @@ def define_tiled_kernels(
 
     elif num_inputs == 3:
 
-        @wp.kernel(grid_stride=False, enable_backward=enable_backward, module="unique")
+        @wp.kernel(module="unique", **kernel_kwargs)
         def kernel_1d(a: wp.array1d[Any], b: wp.array1d[Any], c: wp.array1d[Any], output: wp.array1d[Any]):
             i = wp.tid()
             shape = (wp.static(config.tile_1d[0]),)
@@ -145,7 +152,7 @@ def define_tiled_kernels(
             )
             wp.tile_store(output, tile, offset=offset)
 
-        @wp.kernel(grid_stride=False, enable_backward=enable_backward, module="unique")
+        @wp.kernel(module="unique", **kernel_kwargs)
         def kernel_2d(a: wp.array2d[Any], b: wp.array2d[Any], c: wp.array2d[Any], output: wp.array2d[Any]):
             i, j = wp.tid()
             shape = (wp.static(config.tile_2d[0]), wp.static(config.tile_2d[1]))
@@ -158,7 +165,7 @@ def define_tiled_kernels(
             )
             wp.tile_store(output, tile, offset=offset)
 
-        @wp.kernel(grid_stride=False, enable_backward=enable_backward, module="unique")
+        @wp.kernel(module="unique", **kernel_kwargs)
         def kernel_3d(a: wp.array3d[Any], b: wp.array3d[Any], c: wp.array3d[Any], output: wp.array3d[Any]):
             i, j, k = wp.tid()
             shape = (wp.static(config.tile_3d[0]), wp.static(config.tile_3d[1]), wp.static(config.tile_3d[2]))
@@ -197,16 +204,17 @@ def create_elementwise_kernels(
 ) -> OverloadedKernels:
     """Create the tiled kernels that apply an element-wise function, for all the supported data types.
 
-    :param config: The kernel configuration (tile sizes).
+    :param config: The kernel configuration (tile sizes and ``wp.kernel`` arguments).
     :param function: A callable returning the Warp function for a data type.
     :param signatures: The data types of the kernels' arrays (inputs, then output) for each supported data type.
-        The kernels are differentiable (unless disabled globally) only if all the arrays of all the signatures are
-        floating-point: create the kernels of differentiable and non-differentiable data types in separate calls.
+        The kernels are differentiable (unless disabled globally or by the configuration) only if all the arrays of
+        all the signatures are floating-point: create the kernels of differentiable and non-differentiable data types
+        in separate calls.
 
     :return: The kernels, indexed by ``(number of dimensions, data type)`` for 1D to 3D arrays. Indexing unsupported
         inputs raises TypeError.
     """
-    # differentiable kernels follow the global setting (wp.config.enable_backward)
+    # differentiable kernels follow the configuration or the global setting (wp.config.enable_backward)
     enable_backward = None if is_differentiable(signatures.values()) else False
     kernels = OverloadedKernels()
     generic = {}  # generic kernels by function (shared by the data types with the same function)

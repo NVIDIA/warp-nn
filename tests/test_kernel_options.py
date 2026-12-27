@@ -52,5 +52,8 @@ def test_grid_stride_disabled(decorator):
     keywords = {
         keyword.arg: keyword.value for keyword in (decorator.keywords if isinstance(decorator, ast.Call) else [])
     }
+    unpacked = ast.unparse(keywords[None]) if None in keywords else ""
+    if "grid_stride" not in keywords and "kernel_kwargs" in unpacked and "grid_stride" not in unpacked:
+        return  # disabled by default in the kernel configuration (see KernelConfig.kernel_kwargs)
     assert "grid_stride" in keywords, f"Missing 'grid_stride=False' in '@{ast.unparse(decorator)}'"
     assert ast.literal_eval(keywords["grid_stride"]) is False
