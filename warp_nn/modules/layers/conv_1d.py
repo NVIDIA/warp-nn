@@ -32,7 +32,7 @@ def _create_kernels(
     dilations: tuple[int],
     groups: int,
 ):
-    @wp.kernel(grid_stride=False)
+    @wp.kernel(grid_stride=False, module="unique")
     def kernel(
         input: wp.array3d[float],  # (batch_size, in_channels, in_signal_length)
         weight: wp.array3d[float],  # shape: (out_channels, in_channels / groups, kernel_size)

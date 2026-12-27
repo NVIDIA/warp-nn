@@ -154,15 +154,15 @@ def test_step_single_block_dim(capsys, optimizer_class, disable_graph, max_norm)
     if not utilities.is_device_available(device):
         pytest.skip(f"Device '{device}' is not available")
 
-    # all the kernels of the optimization step (and of the gradient clipping) must be launched with the same block
-    # dimension: Warp loads (compiles) the whole module once per block dimension, and compiling the tiled kernels for
-    # other block dimensions (e.g. 1) is extremely slow on CUDA.
+    # all the kernels launched by the optimization step must use the same block dimension: Warp loads (compiles) a
+    # module once per block dimension, and compiling the tiled kernels for other block dimensions (e.g. 1) is extremely
+    # slow on CUDA. The step clips the gradients in its own kernels, so `clip_by_total_norm` is not launched.
     # Note: it relies on Warp internals (`Module.execs`, keyed by (context, block_dim), and `Module.unload`)
     parameters = _create_parameters([utilities.sample_array(shape=(10, 20))], device)
     optimizer = optimizer_class(parameters, max_norm=max_norm, device=device, disable_graph=disable_graph)
     kernels = [optimizer._kernel_prepare, optimizer._kernel_step]
     if max_norm is not None:
-        kernels += [optimizer._kernel_sum_squares, optimizer._kernel_clip_by_total_norm]
+        kernels.append(optimizer._kernel_sum_squares)
     modules = list({id(kernel.module): kernel.module for kernel in kernels}.values())
     if not all(isinstance(getattr(module, "execs", None), dict) and hasattr(module, "unload") for module in modules):
         pytest.skip("Warp's `Module.execs` or `Module.unload` is not available")

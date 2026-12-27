@@ -40,7 +40,7 @@ def _create_kernels(
     def ratio(m1: wp.float32, scaled_sqrt_m2: wp.float32) -> wp.float32:
         return m1 / (scaled_sqrt_m2 + wp.static(eps))
 
-    @wp.kernel(grid_stride=False, enable_backward=False)
+    @wp.kernel(grid_stride=False, enable_backward=False, module="unique")
     def prepare(
         lr: wp.array1d[wp.float32],
         sum_squares: wp.array1d[wp.float32],
@@ -63,7 +63,7 @@ def _create_kernels(
         if wp.static(decoupled):
             scalars[3] = 1.0 - lr[0] * wp.static(weight_decay)  # decoupled weight decay factor
 
-    @wp.kernel(grid_stride=False, enable_backward=False)
+    @wp.kernel(grid_stride=False, enable_backward=False, module="unique")
     def optimizer_step(
         parameters: wp.array1d[Any],
         gradients: wp.array1d[Any],
@@ -169,8 +169,7 @@ class Adam(Optimizer):
             self._kernel_prepare,
             dim=1,
             device=self._device,
-            # same block_dim as the tiled step kernel (same module): Warp compiles a module once per block_dim,
-            # and compiling the tiled kernel with a block_dim of 1 is extremely slow on CUDA
+            # one block_dim per optimizer, so that each of its kernels is compiled only once
             block_dim=self._config.block_dim,
         )
         self._launchers_step = self._tiled_launchers(self._kernel_step, self._parameters)

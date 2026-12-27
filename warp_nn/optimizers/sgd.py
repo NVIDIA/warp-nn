@@ -33,7 +33,7 @@ def _create_kernels(
 ):
     clip = max_norm is not None
 
-    @wp.kernel(grid_stride=False, enable_backward=False)
+    @wp.kernel(grid_stride=False, enable_backward=False, module="unique")
     def prepare(
         timestep: wp.array1d[wp.float32],
         lr: wp.array1d[wp.float32],
@@ -49,7 +49,7 @@ def _create_kernels(
             # whether the velocity is updated (1) or set to the gradient (0, at the first step)
             scalars[2] = wp.where(timestep[0] > 1.0, 1.0, 0.0)
 
-    @wp.kernel(grid_stride=False, enable_backward=False)
+    @wp.kernel(grid_stride=False, enable_backward=False, module="unique")
     def optimizer_step(
         parameters: wp.array1d[Any],
         gradients: wp.array1d[Any],
@@ -136,8 +136,7 @@ class SGD(Optimizer):
             self._kernel_prepare,
             dim=1,
             device=self._device,
-            # same block_dim as the tiled step kernel (same module): Warp compiles a module once per block_dim,
-            # and compiling the tiled kernel with a block_dim of 1 is extremely slow on CUDA
+            # one block_dim per optimizer, so that each of its kernels is compiled only once
             block_dim=self._config.block_dim,
         )
         self._launchers_step = self._tiled_launchers(self._kernel_step, self._parameters)
