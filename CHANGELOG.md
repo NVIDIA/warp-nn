@@ -1,16 +1,11 @@
 # Changelog
 
-## [Unreleased]
+## [0.6.0] 2026-12-28
 ### Added
 - Add the comparison (`Equal`, `Less`, `LessOrEqual`, `Greater`, `GreaterOrEqual`), logical (`LogicalAnd`,
-  `LogicalNot`, `LogicalOr`, `LogicalXor`), `IsNaN`, `IsInf`, `Where` and `Cast` operators, whose output
-  data type may differ from their inputs'
-- Add the `ReduceMean`, `ReduceSum`, `ReduceMax` and `ReduceMin` operators
-- Add `Reshape`, `Unsqueeze`, `Expand`, `Gather`, the comparison and logical operators, `IsNaN`, `IsInf`, `Where`,
-  `Cast` and the `ReduceMean`/`ReduceSum`/`ReduceMax`/`ReduceMin` reductions to the ONNX inference runtime
-- Evaluate shape computations on the host in the ONNX inference runtime: `Shape` nodes and the nodes computing values
-  from them (with the ONNX reference implementation, once per input shape), e.g. the runtime target shape of a
-  `Reshape` or `Expand`, or the indices of a `Gather` (`x[:, x.shape[1] - 1]`)
+  `LogicalNot`, `LogicalOr`, `LogicalXor`), reduction (`ReduceMean`, `ReduceSum`, `ReduceMax`, `ReduceMin`),
+  `IsNaN`, `IsInf`, `Where` and `Cast` operators, and add them, together with `Reshape`, `Unsqueeze`, `Expand` and
+  `Gather`, to the ONNX inference runtime
 - Fold the ONNX nodes whose inputs are all constants at load time, instead of rejecting them
 - Add the `weight_decay` and `decoupled_weight_decay` arguments to the `Adam` optimizer, and the `AdamW` optimizer
 - Add named groups to the modules' cache (`Cache.group`), to cache different kinds of data under the same keys
